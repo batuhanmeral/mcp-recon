@@ -1,7 +1,5 @@
 # mcp-recon
 
-[![CI](https://github.com/batuhanmeral/mcp-recon/actions/workflows/ci.yml/badge.svg)](https://github.com/batuhanmeral/mcp-recon/actions/workflows/ci.yml)
-
 `mcp-recon` is a low-intensity, metadata-only security scanner for
 [Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers and
 related AI agent surfaces (A2A agent cards and OpenAPI descriptors). It
@@ -10,7 +8,8 @@ prompts) and flags risky metadata, transport and configuration patterns. It
 also audits local MCP client configuration files offline.
 
 > **Only scan systems you own or are explicitly authorized to test.** Every
-> network scan requires the `--authorized` flag as an explicit acknowledgement.
+> network scan requires an explicit acknowledgement: the `--authorized` flag or
+> `"authorized": true` in the configuration file.
 
 ## What it does and does not do
 
@@ -26,7 +25,9 @@ It **never**:
 
 - Calls tools, reads resources, runs prompts or answers server requests (sampling, elicitation).
 - Follows redirects, crawls linked servers, uses environment proxies or sends exploit payloads.
-- Connects to link-local or other special-use addresses (for example cloud metadata endpoints).
+- Connects to link-local, multicast or unspecified addresses (for example
+  `169.254.169.254`). Loopback and private ranges are allowed so that internal
+  servers can be scanned, so make sure authorized hostnames resolve where you expect.
 - Sends credentials over plain HTTP, or accepts credentials on the command line.
 - Launches local processes or sends telemetry.
 
@@ -42,10 +43,23 @@ Download the archive for your platform from the
 [releases page](https://github.com/batuhanmeral/mcp-recon/releases) and verify it:
 
 ```sh
-sha256sum --check --ignore-missing SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
 tar -xzf mcp-recon_<version>_linux_amd64.tar.gz
 ./mcp-recon_<version>_linux_amd64/mcp-recon version
 ```
+
+Release archives and `SHA256SUMS` include GitHub build provenance. Authenticate
+with `gh auth login`, then verify each downloaded file against the release workflow
+and its tag (replace `<archive>` and `vX.Y.Z`; also run for `SHA256SUMS`):
+
+```sh
+gh attestation verify <archive> --repo batuhanmeral/mcp-recon \
+  --signer-workflow batuhanmeral/mcp-recon/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+```
+
+Use `sha256sum -c SHA256SUMS` when all archives are present, or the
+`--ignore-missing` command above for a single platform.
 
 Builds are available for Linux, macOS and Windows on `amd64` and `arm64`.
 
@@ -69,8 +83,8 @@ make build        # writes bin/mcp-recon
 # Scan an MCP endpoint (exact path)
 mcp-recon scan --authorized --target https://mcp.example.com/mcp
 
-# Scan an origin: probes /mcp, /sse, /.well-known/agent-card.json,
-# /.well-known/agent.json and /openapi.json
+# Scan an origin: probes the root, then /mcp, /sse, /.well-known/agent-card.json,
+# /.well-known/agent.json and /openapi.json until a supported protocol is found
 mcp-recon scan --authorized --target https://mcp.example.com
 
 # Authenticated scan: the bearer token is read from an environment variable (HTTPS only)
@@ -109,6 +123,7 @@ Command-line flags override file values. See
 
 ```sh
 mcp-recon config init > scanner.json
+# edit scanner.json: add "targets" and set "authorized": true
 mcp-recon config validate --config scanner.json
 mcp-recon scan --config scanner.json
 ```
@@ -119,7 +134,7 @@ allowlist, which is useful when targets come from a file (`--targets-file`).
 ### Output and exit codes
 
 Formats: `text` (default), `json`, `ndjson`, `sarif` and `html`.
-`--output FILE` writes a report with private (`0600`) permissions and refuses
+`--output FILE` writes a report with private permissions (`0600` on Unix) and refuses
 to overwrite an existing file. Known secret patterns and the supplied token are
 redacted from every format.
 
@@ -140,7 +155,7 @@ redacted from every format.
   run: |
     mcp-recon scan --authorized --target https://mcp.example.com/mcp \
       --token-env MCP_TOKEN --format sarif --output mcp-recon.sarif --fail-on high
-- uses: github/codeql-action/upload-sarif@f3bbb05694c2f74569081c28664c0866d64dec21 # v4.39.3
+- uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
   if: always()
   with:
     sarif_file: mcp-recon.sarif
@@ -198,11 +213,12 @@ The `local` command adds `local-plaintext-credentials` (high),
 
 ```sh
 make check                      # gofmt, go vet, race-enabled tests and build
-make release VERSION=v1.2.3     # cross-compiled archives and SHA256SUMS in dist/
+make release VERSION=v1.2.3     # reproducible archives and SHA256SUMS in dist/ (GNU tar, zip)
 ```
 
 Pushing a `vX.Y.Z` tag runs the [release workflow](.github/workflows/release.yml),
-which tests, cross-compiles and publishes the archives to GitHub Releases.
+which tests, cross-compiles and publishes the archives to GitHub Releases. Tags
+with a suffix such as `v1.2.0-rc.1` are published as pre-releases.
 
 ## Security
 

@@ -130,7 +130,7 @@ func TestSARIFResultsAndIncompleteInvocation(t *testing.T) {
 	if err := json.Unmarshal(b.Bytes(), &s); err != nil {
 		t.Fatal(err)
 	}
-	if s.Version != "2.1.0" || len(s.Runs) != 1 || s.Runs[0].Tool.Driver.Name != "mcp-recon" || s.Runs[0].Tool.Driver.Version != "1.0.0" || len(s.Runs[0].Tool.Driver.Rules) != 2 {
+	if s.Version != "2.1.0" || len(s.Runs) != 1 || s.Runs[0].Tool.Driver.Name != "mcp-recon" || s.Runs[0].Tool.Driver.Version != model.Version || len(s.Runs[0].Tool.Driver.Rules) != 2 {
 		t.Fatalf("bad SARIF: %s", b.String())
 	}
 	run := s.Runs[0]

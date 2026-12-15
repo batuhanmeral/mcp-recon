@@ -1,9 +1,30 @@
 // Package model defines the scanner's versioned, transport-independent report contract.
 package model
 
-import "time"
+import (
+	"runtime/debug"
+	"strings"
+	"time"
+)
 
-const Version = "1.0.0"
+// Version is the scanner release version. Release builds set it with
+// -ldflags "-X github.com/batuhanmeral/mcp-recon/internal/model.Version=1.2.3";
+// Other builds fall back to the embedded module version: the release tag for
+// "go install module@vX.Y.Z", or a VCS pseudo-version for local builds with
+// Go 1.24+. It stays "dev" only when no build information is available.
+var Version = "dev"
+
+func init() { Version = resolveVersion(Version, debug.ReadBuildInfo) }
+
+func resolveVersion(linked string, read func() (*debug.BuildInfo, bool)) string {
+	if linked != "dev" {
+		return strings.TrimPrefix(linked, "v")
+	}
+	if info, ok := read(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return strings.TrimPrefix(info.Main.Version, "v")
+	}
+	return linked
+}
 
 type Tool struct {
 	Name        string         `json:"name"`
