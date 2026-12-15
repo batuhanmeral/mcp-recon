@@ -39,6 +39,7 @@ var catalog = []Rule{
 	{"TOOL-DYNAMIC-DISPATCH", "Possible dynamic dispatch capability", "medium", "capability"},
 	{"TOOL-SCHEMA-INVALID", "Missing or invalid object input schema", "low", "schema"},
 	{"TOOL-SCHEMA-UNBOUNDED", "Input schema lacks explicit structural bounds", "low", "schema"},
+	{"INVENTORY-METADATA-LIMIT", "Inventory metadata omitted at safety limit", "low", "inventory"},
 	{"INVENTORY-DUPLICATE-NAME", "Duplicate inventory name", "low", "inventory"},
 	{"INVENTORY-INVALID-NAME", "Nonportable or invalid inventory name", "low", "inventory"},
 	{"TOOL-ANNOTATION-CONFLICT", "Read-only annotation conflicts with tool name", "low", "annotations"},
@@ -69,6 +70,12 @@ func Analyze(r *model.Result) {
 				r.Findings = append(r.Findings, model.Finding{ID: id, Title: rule.Title, Severity: rule.Severity, Category: rule.Category, Confidence: confidence, Subject: subject, Evidence: evidence, Remediation: remediation})
 				return
 			}
+		}
+	}
+	for _, check := range r.Checks {
+		if check.ID == "inventory-metadata-limit" && check.Status == "error" {
+			add("INVENTORY-METADATA-LIMIT", "high", "", "A schema, annotation, or argument tree exceeded the scanner safety limits and was omitted; enumeration is incomplete.", "Reduce metadata complexity and repeat the scan.")
+			break
 		}
 	}
 	endpoint := r.Endpoint

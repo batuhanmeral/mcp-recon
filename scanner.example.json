@@ -8,6 +8,7 @@
   "max_requests": 32,
   "max_pages": 5,
   "max_items": 500,
+  "max_inventory_bytes": 4194304,
   "max_body_bytes": 2097152,
   "concurrency": 2,
   "format": "text",

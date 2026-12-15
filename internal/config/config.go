@@ -19,25 +19,26 @@ import (
 const maxConfigBytes = 1 << 20
 
 type Config struct {
-	Targets        []string `json:"targets"`
-	Authorized     bool     `json:"authorized"`
-	AllowedOrigins []string `json:"allowed_origins"`
-	Paths          []string `json:"paths"`
-	TimeoutSeconds int      `json:"timeout_seconds"`
-	IntervalMS     int      `json:"interval_ms"`
-	MaxRequests    int      `json:"max_requests"`
-	MaxPages       int      `json:"max_pages"`
-	MaxItems       int      `json:"max_items"`
-	MaxBodyBytes   int64    `json:"max_body_bytes"`
-	Concurrency    int      `json:"concurrency"`
-	TokenEnv       string   `json:"token_env"`
-	Format         string   `json:"format"`
-	FailOn         string   `json:"fail_on"`
-	Mode           string   `json:"mode"`
+	Targets           []string `json:"targets"`
+	Authorized        bool     `json:"authorized"`
+	AllowedOrigins    []string `json:"allowed_origins"`
+	Paths             []string `json:"paths"`
+	TimeoutSeconds    int      `json:"timeout_seconds"`
+	IntervalMS        int      `json:"interval_ms"`
+	MaxRequests       int      `json:"max_requests"`
+	MaxPages          int      `json:"max_pages"`
+	MaxItems          int      `json:"max_items"`
+	MaxInventoryBytes int64    `json:"max_inventory_bytes"`
+	MaxBodyBytes      int64    `json:"max_body_bytes"`
+	Concurrency       int      `json:"concurrency"`
+	TokenEnv          string   `json:"token_env"`
+	Format            string   `json:"format"`
+	FailOn            string   `json:"fail_on"`
+	Mode              string   `json:"mode"`
 }
 
 func Defaults() Config {
-	return Config{TimeoutSeconds: 10, IntervalMS: 250, MaxRequests: 32, MaxPages: 5, MaxItems: 500, MaxBodyBytes: 2 << 20, Concurrency: 2, Paths: []string{"/mcp", "/sse", "/.well-known/agent-card.json", "/.well-known/agent.json", "/openapi.json"}, Format: "text", FailOn: "none", Mode: "scan"}
+	return Config{TimeoutSeconds: 10, IntervalMS: 250, MaxRequests: 32, MaxPages: 5, MaxItems: 500, MaxBodyBytes: 2 << 20, MaxInventoryBytes: 4 << 20, Concurrency: 2, Paths: []string{"/mcp", "/sse", "/.well-known/agent-card.json", "/.well-known/agent.json", "/openapi.json"}, Format: "text", FailOn: "none", Mode: "scan"}
 }
 
 func readJSON(path string) ([]byte, error) {
@@ -212,7 +213,7 @@ func (c *Config) Validate() error {
 	if len(c.Targets) == 0 || len(c.Targets) > 256 {
 		return errors.New("supply between 1 and 256 explicit targets")
 	}
-	if c.TimeoutSeconds < 1 || c.TimeoutSeconds > 60 || c.IntervalMS < 100 || c.IntervalMS > 60000 || c.Concurrency < 1 || c.Concurrency > 4 || c.MaxRequests < 1 || c.MaxRequests > 100 || c.MaxPages < 1 || c.MaxPages > 20 || c.MaxItems < 1 || c.MaxItems > 5000 || c.MaxBodyBytes < 1 || c.MaxBodyBytes > 8<<20 {
+	if c.TimeoutSeconds < 1 || c.TimeoutSeconds > 60 || c.IntervalMS < 100 || c.IntervalMS > 60000 || c.Concurrency < 1 || c.Concurrency > 4 || c.MaxRequests < 1 || c.MaxRequests > 100 || c.MaxPages < 1 || c.MaxPages > 20 || c.MaxItems < 1 || c.MaxItems > 5000 || c.MaxBodyBytes < 1 || c.MaxBodyBytes > 8<<20 || c.MaxInventoryBytes < 1 || c.MaxInventoryBytes > 16<<20 {
 		return errors.New("request limits exceed supported low-intensity bounds")
 	}
 	if !member(c.Mode, "scan", "discover") || !member(c.Format, "text", "json", "ndjson", "sarif", "html") || !member(c.FailOn, "none", "info", "low", "medium", "high", "critical") {

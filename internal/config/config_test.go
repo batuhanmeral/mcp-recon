@@ -214,3 +214,24 @@ func TestLocalURLPathSecretsRedacted(t *testing.T) {
 		}
 	}
 }
+
+func TestInventoryByteBudgetConfig(t *testing.T) {
+	for _, n := range []int64{0, -1, 1, 4 << 20, 16 << 20, (16 << 20) + 1} {
+		b, _ := json.Marshal(map[string]any{"authorized": true, "targets": []string{"http://127.0.0.1/mcp"}, "max_inventory_bytes": n})
+		c, err := Load(writeConfig(t, string(b)))
+		valid := n > 0 && n <= 16<<20
+		if err != nil {
+			t.Errorf("known byte budget field rejected: %v", err)
+			continue
+		}
+		if err = c.Validate(); (err == nil) != valid {
+			t.Errorf("budget %d: %v", n, err)
+		}
+	}
+	b, _ := json.Marshal(Defaults())
+	var fields map[string]any
+	_ = json.Unmarshal(b, &fields)
+	if fields["max_inventory_bytes"] != float64(4<<20) {
+		t.Fatal("default inventory budget must be 4 MiB")
+	}
+}

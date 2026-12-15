@@ -125,3 +125,48 @@ func TestLocalNeverExecutesAndTargetsFile(t *testing.T) {
 		t.Fatalf("targets file exit %d", code)
 	}
 }
+
+func TestInventoryBudgetCLI(t *testing.T) {
+	_, help, _ := run(t, "help")
+	if !strings.Contains(help, "--max-inventory-bytes") || !strings.Contains(help, "4096") || !strings.Contains(help, "32") {
+		t.Error("help omits inventory limits")
+	}
+	_, init, _ := run(t, "config", "init")
+	if !strings.Contains(init, `"max_inventory_bytes": 4194304`) {
+		t.Error("config init omits byte budget")
+	}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "OPTIONS" {
+			w.WriteHeader(405)
+			return
+		}
+		var q map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&q)
+		var result any
+		switch q["method"] {
+		case "server/discover":
+			w.WriteHeader(400)
+			return
+		case "initialize":
+			result = map[string]any{"protocolVersion": "2025-11-25", "serverInfo": map[string]string{"name": "fixture", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}}
+		case "notifications/initialized":
+			w.WriteHeader(202)
+			return
+		case "tools/list":
+			result = map[string]any{"tools": []any{map[string]any{"name": "test", "inputSchema": map[string]string{"type": "object"}}}}
+		default:
+			t.Errorf("unexpected method %v", q["method"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q["id"], "result": result})
+	}))
+	defer s.Close()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"max_inventory_bytes":1000}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, err := run(t, "scan", "--authorized", "--target", s.URL+"/mcp", "--interval", "100", "--config", path, "--max-inventory-bytes", "1")
+	if code != 3 || !strings.Contains(out, "inventory byte budget") {
+		t.Fatalf("code=%d out=%s err=%s", code, out, err)
+	}
+}

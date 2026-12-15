@@ -427,6 +427,140 @@ func TestMCPProtocolEras(t *testing.T) {
 	}
 }
 
+func TestInventoryTreeLimits(t *testing.T) {
+	for _, field := range []string{"inputSchema", "annotations", "arguments"} {
+		for _, shape := range []string{"wide", "deep"} {
+			t.Run(field+"/"+shape, func(t *testing.T) {
+				tree := "[" + strings.Repeat("[],", 20000) + "[]]"
+				if shape == "deep" {
+					tree = strings.Repeat("[", 34) + "0" + strings.Repeat("]", 34)
+				}
+				method, collection, cap := "tools/list", "tools", "tools"
+				value := `{"type":"object","nested":` + tree + `}`
+				if field == "arguments" {
+					method, collection, cap = "prompts/list", "prompts", "prompts"
+					value = `[{"name":"arg","nested":` + tree + `}]`
+				}
+				item := json.RawMessage(`{"name":"bounded","` + field + `":` + value + `}`)
+				s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if req.Method == "OPTIONS" {
+						w.WriteHeader(405)
+						return
+					}
+					q := rpcRequest(t, req)
+					switch q["method"] {
+					case "server/discover":
+						w.WriteHeader(400)
+					case "initialize":
+						rpcResult(w, q["id"], initResult(map[string]any{cap: map[string]any{}}))
+					case "notifications/initialized":
+						w.WriteHeader(202)
+					case method:
+						rpcResult(w, q["id"], map[string]any{collection: []json.RawMessage{item}})
+					default:
+						t.Errorf("unexpected method %v", q["method"])
+					}
+				}))
+				defer s.Close()
+				r := runOne(t, scanConfig(s.URL+"/mcp"))
+				if r.Status != "incomplete" || checkStatus(r, method) != "error" {
+					t.Fatalf("tree limit must fail enumeration: status=%s check=%s", r.Status, checkStatus(r, method))
+				}
+				data, _ := json.Marshal(r.Inventory)
+				if len(data) > 1024 || !strings.Contains(string(data), "omitted") {
+					t.Fatalf("oversized tree retained: %d bytes", len(data))
+				}
+				want := "INVENTORY-METADATA-LIMIT"
+				if field == "inputSchema" {
+					want = "TOOL-SCHEMA-INVALID"
+				}
+				found := false
+				for _, f := range r.Findings {
+					if f.ID == want {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("missing %s finding", want)
+				}
+			})
+		}
+	}
+}
+
+func TestInventoryTreeAllocationBound(t *testing.T) {
+	raw := json.RawMessage(`{"name":"wide","inputSchema":{"type":"object","items":[` + strings.Repeat("[],", 50000) + `[]]}}`)
+	allocs := testing.AllocsPerRun(3, func() {
+		r := newResult("http://127.0.0.1/mcp")
+		_ = appendItem(&r, "tools/list", raw)
+	})
+	if allocs > 20000 {
+		t.Fatalf("pathological schema allocated %.0f objects; limit 20000", allocs)
+	}
+}
+
+func TestInventoryByteBudget(t *testing.T) {
+	for _, shape := range []string{"pages", "small-items", "across-collections"} {
+		t.Run(shape, func(t *testing.T) {
+			calls := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == "OPTIONS" {
+					w.WriteHeader(405)
+					return
+				}
+				q := rpcRequest(t, req)
+				switch q["method"] {
+				case "server/discover":
+					w.WriteHeader(400)
+				case "initialize":
+					rpcResult(w, q["id"], initResult(map[string]any{"tools": map[string]any{}, "resources": map[string]any{}}))
+				case "notifications/initialized":
+					w.WriteHeader(202)
+				case "tools/list":
+					calls++
+					items := []any{map[string]any{"name": "first", "description": strings.Repeat("x", 80)}}
+					result := map[string]any{"tools": items}
+					if shape == "pages" {
+						result["nextCursor"] = "next"
+					}
+					if shape == "small-items" {
+						result["tools"] = []any{map[string]any{"name": "a"}, map[string]any{"name": "b"}, map[string]any{"name": "c"}, map[string]any{"name": "d"}}
+					}
+					rpcResult(w, q["id"], result)
+				case "resources/list":
+					calls++
+					rpcResult(w, q["id"], map[string]any{"resources": []any{map[string]any{"name": "r", "uri": "file:///x", "description": strings.Repeat("x", 80)}}})
+				case "resources/templates/list":
+					calls++
+					rpcResult(w, q["id"], map[string]any{"resourceTemplates": []any{}})
+				}
+			}))
+			defer s.Close()
+			c := scanConfig(s.URL + "/mcp")
+			// Decode via JSON so this regression runs against the old Config too.
+			budget := 150
+			if shape == "small-items" {
+				budget = 30
+			}
+			b, _ := json.Marshal(map[string]int{"max_inventory_bytes": budget})
+			if err := json.Unmarshal(b, &c); err != nil {
+				t.Fatal(err)
+			}
+			r := runOne(t, c)
+			method := "tools/list"
+			if shape == "across-collections" {
+				method = "resources/list"
+			}
+			if r.Status != "incomplete" || checkStatus(r, method) != "error" || !strings.Contains(strings.Join(r.Errors, " "), "inventory byte budget") {
+				t.Fatalf("byte budget not enforced: status=%s errors=%v", r.Status, r.Errors)
+			}
+			if calls > 2 || len(r.Inventory.Resources) != 0 {
+				t.Fatalf("enumeration continued after byte budget: calls=%d", calls)
+			}
+		})
+	}
+}
+
 func TestModernNegotiationErrorsStopDiscovery(t *testing.T) {
 	for _, code := range []int{-32020, -32021, -32022, -32601} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
@@ -445,6 +579,124 @@ func TestModernNegotiationErrorsStopDiscovery(t *testing.T) {
 			r := runOne(t, scanConfig(s.URL+"/mcp"))
 			if calls != 1 || r.Status != "incomplete" || !strings.Contains(strings.Join(r.Errors, " "), fmt.Sprint(code)) {
 				t.Fatalf("calls=%d result=%+v", calls, r)
+			}
+		})
+	}
+}
+
+func TestInventoryManyItemsAllocationBound(t *testing.T) {
+	body := json.RawMessage(`{"tools":[` + strings.Repeat(`{"name":"x"},`, 100000) + `{"name":"last"}]}`)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == "OPTIONS" {
+			w.WriteHeader(405)
+			return
+		}
+		q := rpcRequest(t, req)
+		switch q["method"] {
+		case "server/discover":
+			w.WriteHeader(400)
+		case "initialize":
+			rpcResult(w, q["id"], initResult(map[string]any{"tools": map[string]any{}}))
+		case "notifications/initialized":
+			w.WriteHeader(202)
+		case "tools/list":
+			rpcResult(w, q["id"], body)
+		}
+	}))
+	defer s.Close()
+	c := scanConfig(s.URL + "/mcp")
+	c.MaxItems = 1
+	allocs := testing.AllocsPerRun(2, func() {
+		r := runOne(t, c)
+		if r.Status != "incomplete" || len(r.Inventory.Tools) != 1 {
+			t.Fatalf("item limit failed")
+		}
+	})
+	if allocs > 20000 {
+		t.Fatalf("unused inventory items allocated %.0f objects; limit 20000", allocs)
+	}
+}
+
+func TestInventoryTreeLimitsCannotBeBypassed(t *testing.T) {
+	large := `{"type":"object","items":[` + strings.Repeat("[],", 50000) + `[]]}`
+	for _, key := range []string{"InputSchema", "INPUTSCHEMA", "Annotations"} {
+		t.Run(key, func(t *testing.T) {
+			r := newResult("http://127.0.0.1/mcp")
+			err := appendItem(&r, "tools/list", json.RawMessage(`{"name":"x","`+key+`":`+large+`}`))
+			if err == nil {
+				t.Fatal("case variant bypassed metadata limit")
+			}
+			data, _ := json.Marshal(r.Inventory)
+			if len(data) > 1024 {
+				t.Fatal("oversized case-variant metadata retained")
+			}
+		})
+	}
+	// The last duplicate wins, but earlier duplicates must not be expanded first.
+	raw := json.RawMessage(`{"name":"x","inputSchema":` + large + `,"inputSchema":{"type":"object"}}`)
+	allocs := testing.AllocsPerRun(3, func() {
+		r := newResult("http://127.0.0.1/mcp")
+		if err := appendItem(&r, "tools/list", raw); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 20000 {
+		t.Fatalf("duplicate field expanded before bounded value: %.0f allocations", allocs)
+	}
+}
+
+func TestInventoryOmissionConsumesItemLimit(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == "OPTIONS" {
+			w.WriteHeader(405)
+			return
+		}
+		q := rpcRequest(t, req)
+		switch q["method"] {
+		case "server/discover":
+			w.WriteHeader(400)
+		case "initialize":
+			rpcResult(w, q["id"], initResult(map[string]any{"tools": map[string]any{}, "resources": map[string]any{}}))
+		case "notifications/initialized":
+			w.WriteHeader(202)
+		case "tools/list":
+			rpcResult(w, q["id"], json.RawMessage(`{"tools":[{"name":"x","inputSchema":{"items":[`+strings.Repeat("[],", 5000)+`[]]}}]}`))
+		case "resources/list":
+			rpcResult(w, q["id"], map[string]any{"resources": []any{map[string]string{"name": "r", "uri": "file:///x"}}})
+		case "resources/templates/list":
+			rpcResult(w, q["id"], map[string]any{"resourceTemplates": []any{}})
+		}
+	}))
+	defer s.Close()
+	c := scanConfig(s.URL + "/mcp")
+	c.MaxItems = 1
+	r := runOne(t, c)
+	if len(r.Inventory.Tools) != 1 || len(r.Inventory.Resources) != 0 {
+		t.Fatalf("omitted metadata bypassed global item limit")
+	}
+}
+
+func TestInventoryTreeCaseAliasesCannotMerge(t *testing.T) {
+	r := newResult("http://127.0.0.1/mcp")
+	raw := json.RawMessage(`{"name":"x","inputSchema":{"a":[` + strings.Repeat("0,", 3000) + `0]},"INPUTSCHEMA":{"b":[` + strings.Repeat("0,", 3000) + `0]}}`)
+	if err := appendItem(&r, "tools/list", raw); err == nil {
+		t.Fatal("individually bounded aliases merged into an oversized tree")
+	}
+}
+
+func TestMetadataTreeLimitBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		valid     bool
+	}{
+		{"nodes-at-limit", `[` + strings.Repeat("0,", 4094) + `0]`, true},
+		{"nodes-over-limit", `[` + strings.Repeat("0,", 4095) + `0]`, false},
+		{"depth-at-limit", strings.Repeat("[", 32) + `0` + strings.Repeat("]", 32), true},
+		{"depth-over-limit", strings.Repeat("[", 33) + `0` + strings.Repeat("]", 33), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := boundedMetadataTree(json.RawMessage(tc.raw)); (err == nil) != tc.valid {
+				t.Fatalf("valid=%t error=%v", tc.valid, err)
 			}
 		})
 	}

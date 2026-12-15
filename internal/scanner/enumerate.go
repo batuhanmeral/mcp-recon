@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"strings"
 
 	"github.com/batuhanmeral/mcp-recon/internal/config"
 	"github.com/batuhanmeral/mcp-recon/internal/model"
@@ -13,6 +15,7 @@ import (
 
 func enumerate(ctx context.Context, client *transport.Client, cfg config.Config, r *model.Result) {
 	remaining := cfg.MaxItems
+	remainingBytes := cfg.MaxInventoryBytes
 	for _, listing := range []struct{ cap, method, key string }{{"tools", "tools/list", "tools"}, {"resources", "resources/list", "resources"}, {"resources", "resources/templates/list", "resourceTemplates"}, {"prompts", "prompts/list", "prompts"}} {
 		capability, advertised := r.Capabilities[listing.cap]
 		if !advertised {
@@ -27,20 +30,23 @@ func enumerate(ctx context.Context, client *transport.Client, cfg config.Config,
 			failure(r, listing.method, errors.New("global inventory item limit reached before enumeration"))
 			continue
 		}
-		err := enumerateList(ctx, client, cfg, r, listing.method, listing.key, &remaining)
+		err := enumerateList(ctx, client, cfg, r, listing.method, listing.key, &remaining, &remainingBytes)
 		if err != nil {
 			var rpcErr *transport.RPCError
 			if listing.method == "resources/templates/list" && errors.As(err, &rpcErr) && rpcErr.Code == -32601 {
 				check(r, listing.method, "skipped", "Optional resource template listing is not implemented.")
 			} else {
 				failure(r, listing.method, err)
+				if errors.Is(err, errInventoryBudget) {
+					return
+				}
 			}
 		} else {
 			check(r, listing.method, "passed", "Advertised inventory enumerated within configured limits.")
 		}
 	}
 }
-func enumerateList(ctx context.Context, client *transport.Client, cfg config.Config, r *model.Result, method, key string, remaining *int) error {
+func enumerateList(ctx context.Context, client *transport.Client, cfg config.Config, r *model.Result, method, key string, remaining *int, remainingBytes *int64) error {
 	cursor := ""
 	seen := map[string]bool{}
 	for page := 0; page < cfg.MaxPages; page++ {
@@ -57,18 +63,31 @@ func enumerateList(ctx context.Context, client *transport.Client, cfg config.Con
 		if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			return errors.New("inventory collection is missing or null")
 		}
-		var items []json.RawMessage
-		if json.Unmarshal(raw, &items) != nil {
+		// Decode one entry at a time: a bounded response may still contain
+		// millions of tiny entries that must not all allocate RawMessages.
+		items := json.NewDecoder(bytes.NewReader(raw))
+		opening, err := items.Token()
+		if err != nil || opening != json.Delim('[') {
 			return errors.New("inventory collection must be an array")
 		}
-		for _, item := range items {
+		for items.More() {
 			if *remaining == 0 {
 				return errors.New("global inventory item limit reached")
 			}
+			var item json.RawMessage
+			if err := items.Decode(&item); err != nil {
+				return errors.New("invalid inventory entry")
+			}
+			// Charge raw entry bytes before expanding arbitrary JSON trees. The
+			// shared budget includes every collection and previously retained page.
+			if int64(len(item)) > *remainingBytes {
+				return errInventoryBudget
+			}
+			*remainingBytes -= int64(len(item))
+			*remaining-- // Omission markers are retained inventory entries too.
 			if err = appendItem(r, method, item); err != nil {
 				return err
 			}
-			*remaining--
 		}
 		next := ""
 		if value, exists := response["nextCursor"]; exists {
@@ -93,6 +112,41 @@ func enumerateList(ctx context.Context, client *transport.Client, cfg config.Con
 	}
 	return errors.New("pagination page limit reached with more pages available")
 }
+
+// Limits apply before decoding into map[string]any. Counting tokens avoids
+// allocating one Go object per attacker-controlled array element or map entry.
+const maxMetadataNodes = 4096
+const maxMetadataDepth = 32
+
+var errInventoryBudget = errors.New("global inventory byte budget exceeded")
+var errMetadataTree = errors.New("inventory metadata tree exceeds 4096 nodes or depth 32; field omitted")
+
+func boundedMetadataTree(raw json.RawMessage) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	depth, nodes := 0, 0
+	for {
+		token, err := d.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if delim, ok := token.(json.Delim); ok {
+			if delim == '}' || delim == ']' {
+				depth--
+				continue
+			}
+			depth++
+		}
+		nodes++
+		if depth > maxMetadataDepth || nodes > maxMetadataNodes {
+			return errMetadataTree
+		}
+	}
+}
+
 func appendItem(r *model.Result, method string, raw json.RawMessage) error {
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil || object == nil {
@@ -108,6 +162,47 @@ func appendItem(r *model.Result, method string, raw json.RawMessage) error {
 		if v, ok := object[key]; ok && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
 			return errors.New("inventory entry contains a null metadata field")
 		}
+	}
+	var limited bool
+	// Only complex fields retained by the model need expansion checks. Unknown
+	// extensions remain raw and are discarded, as before.
+	fields := []string{}
+	if method == "tools/list" {
+		fields = []string{"inputSchema", "annotations"}
+	}
+	if method == "prompts/list" {
+		fields = []string{"arguments"}
+	}
+	seenFields := map[string]bool{}
+	for field, value := range object {
+		for _, retained := range fields {
+			// encoding/json matches struct fields case-insensitively too.
+			if !strings.EqualFold(field, retained) {
+				continue
+			}
+			if seenFields[retained] {
+				return errors.New("ambiguous inventory metadata field aliases")
+			}
+			seenFields[retained] = true
+			if err := boundedMetadataTree(value); err != nil {
+				if !errors.Is(err, errMetadataTree) {
+					return errors.New("invalid inventory metadata tree")
+				}
+				limited = true
+				marker := `{"x-mcp-recon-omitted":"metadata tree limit exceeded"}`
+				if retained == "arguments" {
+					marker = `[{"name":"[omitted]","x-mcp-recon-omitted":"metadata tree limit exceeded"}]`
+				}
+				object[field] = json.RawMessage(marker)
+			}
+		}
+	}
+	// Decode only the checked values, never the original bytes: earlier duplicate
+	// fields in the original JSON could otherwise expand before being overwritten.
+	var err error
+	raw, err = json.Marshal(object)
+	if err != nil {
+		return errors.New("invalid inventory metadata")
 	}
 	switch method {
 	case "tools/list":
@@ -148,6 +243,10 @@ func appendItem(r *model.Result, method string, raw json.RawMessage) error {
 			}
 		}
 		r.Inventory.Prompts = append(r.Inventory.Prompts, v)
+	}
+	if limited {
+		failure(r, "inventory-metadata-limit", errMetadataTree)
+		return errMetadataTree
 	}
 	return nil
 }

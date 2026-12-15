@@ -338,3 +338,33 @@ func TestPercentEncodedExplicitSecretRedacted(t *testing.T) {
 		t.Fatalf("token leaked: %s", out[0].Inventory.Tools[0].Description)
 	}
 }
+
+func TestRenderExplicitSecretsSingleCopy(t *testing.T) {
+	in := sample()
+	in[0].Inventory.Tools[0].Description = "private-canary-value"
+	for _, format := range []string{"text", "json", "ndjson", "html", "sarif"} {
+		var out bytes.Buffer
+		if err := Render(&out, format, in, "private-canary-value"); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), "private-canary-value") {
+			t.Fatalf("%s leaks explicit secret", format)
+		}
+	}
+	if in[0].Inventory.Tools[0].Description != "private-canary-value" {
+		t.Fatal("caller data mutated")
+	}
+	path := filepath.Join(t.TempDir(), "report.json")
+	if err := WriteFile(path, "json", in, "private-canary-value"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "private-canary-value") {
+		t.Fatalf("file redaction failed: %v", err)
+	}
+	withSecrets := testing.AllocsPerRun(3, func() { _ = Render(io.Discard, "json", in, "private-canary-value") })
+	withoutSecrets := testing.AllocsPerRun(3, func() { _ = Render(io.Discard, "json", in) })
+	if withSecrets > withoutSecrets*1.25 {
+		t.Fatalf("explicit secrets require a second copy: %.0f vs %.0f allocations", withSecrets, withoutSecrets)
+	}
+}

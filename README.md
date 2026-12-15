@@ -41,7 +41,7 @@ It **never**:
 - Launches local processes or sends telemetry.
 
 Requests are rate limited (global spacing, per-target request budget, page,
-item and body-size caps). Incomplete scans exit with code `3` and are never
+item, body-size and retained MCP inventory byte caps). Incomplete scans exit with code `3` and are never
 reported as clean.
 
 ## Install
@@ -111,6 +111,19 @@ mcp-recon diff --before before.json --after after.json
 ```
 
 Run `mcp-recon help` for every option and its limits.
+
+MCP enumeration has a per-target raw inventory budget of 4 MiB across all
+collections and pages (`--max-inventory-bytes`, JSON `max_inventory_bytes`;
+range 1–16777216 bytes). Entries are charged before decoding, including fields
+that are not retained. Exhausting the budget stops enumeration with an error
+check, an `incomplete` result and exit code `3`.
+
+Each schema, annotation or prompt-argument tree is limited to 4096 JSON nodes
+(including object keys) and 32 nested containers. Oversized fields are replaced
+by an explicit omission marker; enumeration of that collection stops with an
+error and `INVENTORY-METADATA-LIMIT` (also `TOOL-SCHEMA-INVALID` for an omitted
+input schema). These are fixed safety limits. Reports redact supplied secrets
+and generic credential patterns in a single copy of the collected results.
 
 ### Commands
 
@@ -184,6 +197,7 @@ severe finding.
 | `CORS-WILDCARD` | low | Wildcard CORS origin |
 | `CORS-WILDCARD-CREDENTIALS` | low | Incompatible credentialed wildcard CORS |
 | `INVENTORY-DUPLICATE-NAME` | low | Duplicate inventory name |
+| `INVENTORY-METADATA-LIMIT` | low | Inventory metadata omitted at safety limit |
 | `INVENTORY-INVALID-NAME` | low | Nonportable or invalid inventory name |
 | `MCP-ANONYMOUS-INVENTORY` | low | Anonymous MCP inventory exposure |
 | `METADATA-SECRET` | medium | Possible credential material in metadata |

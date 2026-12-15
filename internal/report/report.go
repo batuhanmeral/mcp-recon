@@ -23,8 +23,8 @@ type Envelope struct {
 	Results       []model.Result `json:"results"`
 }
 
-func sanitized(results []model.Result) []model.Result {
-	out := RedactSecrets(results, nil)
+func sanitized(results []model.Result, secrets ...string) []model.Result {
+	out := RedactSecrets(results, secrets)
 	if out == nil {
 		out = []model.Result{}
 	}
@@ -47,8 +47,9 @@ func sanitized(results []model.Result) []model.Result {
 }
 
 // Render writes a sanitized report without changing the caller's results.
-func Render(w io.Writer, format string, results []model.Result) error {
-	results = sanitized(results)
+// Explicit secrets and generic redaction share a single independent copy.
+func Render(w io.Writer, format string, results []model.Result, secrets ...string) error {
+	results = sanitized(results, secrets...)
 	enc := json.NewEncoder(w)
 	switch format {
 	case "json":
@@ -171,7 +172,7 @@ func sarifReport(results []model.Result) map[string]any {
 
 // WriteFile publishes a complete private report atomically, refusing to replace
 // any existing path (including symlinks). The destination directory must exist.
-func WriteFile(path string, format string, results []model.Result) (err error) {
+func WriteFile(path string, format string, results []model.Result, secrets ...string) (err error) {
 	if _, statErr := os.Lstat(path); statErr == nil {
 		return fmt.Errorf("report destination already exists")
 	} else if !os.IsNotExist(statErr) {
@@ -184,7 +185,7 @@ func WriteFile(path string, format string, results []model.Result) (err error) {
 	temp := file.Name()
 	defer os.Remove(temp)
 	defer file.Close()
-	if err = Render(file, format, results); err != nil {
+	if err = Render(file, format, results, secrets...); err != nil {
 		return err
 	}
 	if err = file.Sync(); err != nil {

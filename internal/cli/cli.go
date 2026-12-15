@@ -47,6 +47,7 @@ Scan options:
   --max-requests N      Per-target total request budget, 1..100 (default 32)
   --max-pages N         Per-collection page limit, 1..20 (default 5)
   --max-items N         Per-target inventory limit, 1..5000 (default 500)
+  --max-inventory-bytes N  Per-target MCP inventory bytes, 1..16777216 (default 4194304)
   --max-body-bytes N    Response limit up to 8388608 (default 2097152)
   --format FORMAT       text, json, ndjson, sarif, html (default text)
   --output FILE         Private report file; refuses existing destinations
@@ -56,6 +57,7 @@ Safety:
   Only initialization, metadata GET, inventory listing and CORS OPTIONS.
   No tools/call, resource reads, prompt execution, local process launches,
   redirects, linked-server crawling, exploit payloads or telemetry.
+  MCP schema/annotation/argument trees: at most 4096 nodes and depth 32.
   Origin targets probe configured paths; non-root endpoint paths are exact.
   Streamable HTTP JSON/SSE is supported. Legacy SSE, WebSocket and stdio
   endpoints are not actively enumerated. Local client JSON is read passively.
@@ -146,6 +148,7 @@ func scanCommand(ctx context.Context, command string, args []string, stdin io.Re
 	f.IntVar(&values.MaxRequests, "max-requests", values.MaxRequests, "request limit")
 	f.IntVar(&values.MaxPages, "max-pages", values.MaxPages, "page limit")
 	f.IntVar(&values.MaxItems, "max-items", values.MaxItems, "inventory limit")
+	f.Int64Var(&values.MaxInventoryBytes, "max-inventory-bytes", values.MaxInventoryBytes, "inventory byte budget")
 	f.Int64Var(&values.MaxBodyBytes, "max-body-bytes", values.MaxBodyBytes, "body byte limit")
 	if e := f.Parse(args); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
@@ -195,6 +198,8 @@ func scanCommand(ctx context.Context, command string, args []string, stdin io.Re
 			cfg.MaxPages = values.MaxPages
 		case "max-items":
 			cfg.MaxItems = values.MaxItems
+		case "max-inventory-bytes":
+			cfg.MaxInventoryBytes = values.MaxInventoryBytes
 		case "max-body-bytes":
 			cfg.MaxBodyBytes = values.MaxBodyBytes
 		}
@@ -222,8 +227,7 @@ func scanCommand(ctx context.Context, command string, args []string, stdin io.Re
 	if e != nil {
 		return fail(errOut, e)
 	}
-	results = report.RedactSecrets(results, []string{token})
-	if e := render(out, output, cfg.Format, results); e != nil {
+	if e := render(out, output, cfg.Format, results, token); e != nil {
 		return fail(errOut, e)
 	}
 	if ctx.Err() != nil {
@@ -267,11 +271,11 @@ func readTargets(path string, stdin io.Reader) ([]string, error) {
 	}
 	return targets, nil
 }
-func render(w io.Writer, path, format string, results []model.Result) error {
+func render(w io.Writer, path, format string, results []model.Result, secrets ...string) error {
 	if path != "" {
-		return report.WriteFile(path, format, results)
+		return report.WriteFile(path, format, results, secrets...)
 	}
-	return report.Render(w, format, results)
+	return report.Render(w, format, results, secrets...)
 }
 func exitCode(results []model.Result, threshold string) int {
 	ranks := map[string]int{"none": 99, "info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
