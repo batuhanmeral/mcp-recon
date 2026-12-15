@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/batuhanmeral/mcp-recon/internal/model"
 )
@@ -24,7 +25,11 @@ type Envelope struct {
 }
 
 func sanitized(results []model.Result, secrets ...string) []model.Result {
-	out := RedactSecrets(results, secrets)
+	return sanitizedWithTransform(results, nil, secrets...)
+}
+
+func sanitizedWithTransform(results []model.Result, transform func(string) string, secrets ...string) []model.Result {
+	out := redactSecrets(results, secrets, transform)
 	if out == nil {
 		out = []model.Result{}
 	}
@@ -49,7 +54,11 @@ func sanitized(results []model.Result, secrets ...string) []model.Result {
 // Render writes a sanitized report without changing the caller's results.
 // Explicit secrets and generic redaction share a single independent copy.
 func Render(w io.Writer, format string, results []model.Result, secrets ...string) error {
-	results = sanitized(results, secrets...)
+	var transform func(string) string
+	if format == "text" || format == "html" {
+		transform = escapePresentation
+	}
+	results = sanitizedWithTransform(results, transform, secrets...)
 	enc := json.NewEncoder(w)
 	switch format {
 	case "json":
@@ -128,6 +137,29 @@ func Render(w io.Writer, format string, results []model.Result, secrets ...strin
 	default:
 		return fmt.Errorf("unsupported report format %q", Redact(format))
 	}
+}
+
+// escapePresentation is applied inside the redaction copy, after explicit
+// secrets are masked and before generic redaction removes terminal controls.
+func escapePresentation(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
 }
 
 var htmlReport = template.Must(template.New("report").Parse(`<!doctype html>

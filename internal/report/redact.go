@@ -1,6 +1,7 @@
 package report
 
 import (
+	"fmt"
 	"net/url"
 	"reflect"
 	"regexp"
@@ -14,12 +15,14 @@ import (
 const hidden = "[REDACTED]"
 
 var (
-	terminalEscape   = regexp.MustCompile(`\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])`)
-	credentialHeader = regexp.MustCompile(`(?im)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|mcp-session-id)\s*:[^\r\n]*`)
-	bearer           = regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+[a-z0-9._~+/=-]+`)
-	assignment       = regexp.MustCompile(`(?i)((?:"|')?\b(?:api[_-]?key|(?:aws[_-]?)?secret[_-]?access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret|token|credential|session[_-]?id)\b(?:"|')?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
-	credentialToken  = regexp.MustCompile(`\b(?:gh[pousr]_[a-zA-Z0-9_]{8,}|github_pat_[a-zA-Z0-9_]{8,}|glpat-[a-zA-Z0-9_-]{8,}|xox[baprs]-[a-zA-Z0-9-]{10,}|sk-[a-zA-Z0-9_-]{12,}|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+)\b`)
-	urlPattern       = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s<>"']+`)
+	templateExpression      = regexp.MustCompile(`\{[^{}]*\}`)
+	validTemplateExpression = regexp.MustCompile(`^\{[+#./;?&]?[A-Za-z0-9_%.]+(?::[0-9]+|\*)?(?:,[A-Za-z0-9_%.]+(?::[0-9]+|\*)?)*\}$`)
+	terminalEscape          = regexp.MustCompile(`\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])`)
+	credentialHeader        = regexp.MustCompile(`(?im)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|mcp-session-id)\s*:[^\r\n]*`)
+	bearer                  = regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+[a-z0-9._~+/=-]+`)
+	assignment              = regexp.MustCompile(`(?i)((?:"|')?\b(?:api[_-]?key|(?:aws[_-]?)?secret[_-]?access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret|token|credential|session[_-]?id)\b(?:"|')?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
+	credentialToken         = regexp.MustCompile(`\b(?:gh[pousr]_[a-zA-Z0-9_]{8,}|github_pat_[a-zA-Z0-9_]{8,}|glpat-[a-zA-Z0-9_-]{8,}|xox[baprs]-[a-zA-Z0-9-]{10,}|sk-[a-zA-Z0-9_-]{12,}|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+)\b`)
+	urlPattern              = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s<>"']+`)
 )
 
 // Redact removes terminal controls and common credentials from untrusted text.
@@ -33,7 +36,26 @@ func Redact(text string) string {
 		return r
 	}, text)
 	text = urlPattern.ReplaceAllStringFunc(text, func(raw string) string {
-		u, err := url.Parse(raw)
+		// Hide RFC 6570 expressions while parsing URI structure. Choose a
+		// collision-free host-safe prefix and restore only surviving placeholders.
+		prefix := "mcprecontemplate"
+		for strings.Contains(strings.ToLower(raw), prefix) {
+			prefix += "x"
+		}
+		expressions := []string{}
+		invalid := false
+		protected := templateExpression.ReplaceAllStringFunc(raw, func(expr string) string {
+			if !validTemplateExpression.MatchString(expr) {
+				invalid = true
+			}
+			token := fmt.Sprintf("%s%d", prefix, len(expressions))
+			expressions = append(expressions, expr)
+			return token
+		})
+		if invalid || strings.ContainsAny(protected, "{}") {
+			return "[REDACTED_URL]"
+		}
+		u, err := url.Parse(protected)
 		if err != nil {
 			return "[REDACTED_URL]"
 		}
@@ -51,7 +73,11 @@ func Redact(text string) string {
 			}
 			u.RawQuery = query.Encode()
 		}
-		return u.String()
+		result := u.String()
+		for i := len(expressions) - 1; i >= 0; i-- {
+			result = strings.ReplaceAll(result, fmt.Sprintf("%s%d", prefix, i), expressions[i])
+		}
+		return result
 	})
 	text = credentialHeader.ReplaceAllString(text, "[REDACTED_HEADER]")
 	text = bearer.ReplaceAllString(text, "Bearer "+hidden)
@@ -80,6 +106,10 @@ func sensitiveKey(key string) bool {
 // RedactSecrets returns an independent copy, masking explicit credentials in
 // every string (including map keys), followed by generic redaction.
 func RedactSecrets(results []model.Result, secrets []string) []model.Result {
+	return redactSecrets(results, secrets, nil)
+}
+
+func redactSecrets(results []model.Result, secrets []string, transform func(string) string) []model.Result {
 	ordered := append([]string(nil), secrets...)
 	sort.Slice(ordered, func(i, j int) bool { return len(ordered[i]) > len(ordered[j]) })
 	mask := func(s string) string {
@@ -92,7 +122,13 @@ func RedactSecrets(results []model.Result, secrets []string) []model.Result {
 	}
 	// Redact normalizes URLs, which decodes percent-escapes; mask again so an
 	// encoded reflection of a secret cannot come back as plaintext.
-	clean := func(s string) string { return mask(Redact(mask(s))) }
+	clean := func(s string) string {
+		s = mask(s)
+		if transform != nil {
+			s = transform(s)
+		}
+		return mask(Redact(s))
+	}
 	out := copyValue(reflect.ValueOf(results), clean).Interface().([]model.Result)
 	// Header names remain useful evidence; raw values can contain vendor-specific
 	// credentials even when their names do not match known credential headers.

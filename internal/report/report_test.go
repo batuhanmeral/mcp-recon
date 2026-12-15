@@ -368,3 +368,85 @@ func TestRenderExplicitSecretsSingleCopy(t *testing.T) {
 		t.Fatalf("explicit secrets require a second copy: %.0f vs %.0f allocations", withSecrets, withoutSecrets)
 	}
 }
+
+func TestPresentationEscapesSpoofing(t *testing.T) {
+	for _, format := range []string{"text", "html"} {
+		in := sample()
+		in[0].Inventory.Tools[0].Description = "line\nforged\r\ttab\u202eend\u202c"
+		in[0].Findings[0].Evidence = in[0].Inventory.Tools[0].Description
+		var b bytes.Buffer
+		if err := Render(&b, format, in); err != nil {
+			t.Fatal(err)
+		}
+		if strings.ContainsAny(b.String(), "\u202e\u202c\r\t") || !strings.Contains(b.String(), `line\nforged\r\ttab`) {
+			t.Fatalf("unsafe %s: %s", format, b.String())
+		}
+	}
+	in := sample()
+	in[0].Inventory.Tools[0].Description = "line\n\u202eend"
+	var b bytes.Buffer
+	if err := Render(&b, "json", in); err != nil {
+		t.Fatal(err)
+	}
+	var env Envelope
+	if err := json.Unmarshal(b.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Results[0].Inventory.Tools[0].Description != in[0].Inventory.Tools[0].Description {
+		t.Fatal("JSON presentation changed")
+	}
+}
+
+func TestResourceTemplateRedaction(t *testing.T) {
+	for _, tt := range []struct{ in, want string }{
+		{"notes://{note_id}", "notes://{note_id}"},
+		{"https://example.test/{+path}{?query}", "https://example.test/{+path}{?query}"},
+		{"notes://user:password@{host}/{id}?token=secret#fragment", "notes://{host}/{id}?token=[REDACTED]"},
+		{"https://example.test/{id}?token={secret}", "https://example.test/{id}?token=[REDACTED]"},
+		{"https://bad%host/{id}", "[REDACTED_URL]"},
+		{"notes://{bad", "[REDACTED_URL]"},
+	} {
+		if got := Redact(tt.in); got != tt.want {
+			t.Errorf("%q: got %q want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestPresentationMasksExplicitSecretsBeforeEscaping(t *testing.T) {
+	in := sample()
+	secret := "opaque\nvalue"
+	in[0].Inventory.Tools[0].Description = secret
+	for _, format := range []string{"text", "html"} {
+		var b bytes.Buffer
+		if err := Render(&b, format, in, secret); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(b.String(), "opaque") {
+			t.Fatalf("explicit secret leaked in %s", format)
+		}
+	}
+}
+
+func TestPresentationUsesSingleInventoryCopy(t *testing.T) {
+	in := sample()
+	values := make([]any, 8000)
+	for i := range values {
+		values[i] = float64(i)
+	}
+	in[0].Inventory.Tools[0].InputSchema["enum"] = values
+	baseline := testing.AllocsPerRun(3, func() {
+		if err := Render(io.Discard, "json", in); err != nil {
+			panic(err)
+		}
+	})
+	for _, format := range []string{"text", "html"} {
+		allocs := testing.AllocsPerRun(3, func() {
+			if err := Render(io.Discard, format, in); err != nil {
+				panic(err)
+			}
+		})
+		if allocs > baseline*1.3 {
+			t.Errorf("%s allocated %.0f objects vs %.0f for a single copy; limit 1.3x", format, allocs, baseline)
+		}
+	}
+}
