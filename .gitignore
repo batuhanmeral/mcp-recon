@@ -1,0 +1,6 @@
+.docs/
+bin/
+coverage.out
+*.prof
+.env
+scan-results*

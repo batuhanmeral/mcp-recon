@@ -1,0 +1,321 @@
+package scanner
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/batuhanmeral/mcp-recon/internal/config"
+	"github.com/batuhanmeral/mcp-recon/internal/model"
+)
+
+func scanConfig(target string) config.Config {
+	c := config.Defaults()
+	c.Authorized = true
+	c.Targets = []string{target}
+	c.IntervalMS = 100
+	return c
+}
+func checkStatus(r model.Result, id string) string {
+	for _, c := range r.Checks {
+		if c.ID == id {
+			return c.Status
+		}
+	}
+	return ""
+}
+func runOne(t *testing.T, c config.Config) model.Result {
+	t.Helper()
+	rs, e := Run(context.Background(), c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(rs) != 1 {
+		t.Fatalf("results %d", len(rs))
+	}
+	return rs[0]
+}
+func rpcResult(w http.ResponseWriter, id any, result any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+}
+func initResult(caps map[string]any) map[string]any {
+	return map[string]any{"protocolVersion": "2025-11-25", "serverInfo": map[string]any{"name": "fixture", "version": "1.0"}, "capabilities": caps}
+}
+func rpcRequest(t *testing.T, r *http.Request) map[string]any {
+	t.Helper()
+	var req map[string]any
+	if e := json.NewDecoder(r.Body).Decode(&req); e != nil {
+		t.Errorf("bad request: %v", e)
+	}
+	return req
+}
+func TestAuthorizationAndTokenValidationPrecedeNetwork(t *testing.T) {
+	var calls atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+	defer s.Close()
+	c := scanConfig(s.URL)
+	c.Authorized = false
+	if _, e := Run(context.Background(), c); e == nil {
+		t.Fatal("unauthorized scan accepted")
+	}
+	c.Authorized = true
+	c.TokenEnv = "SCANNER_TEST_TOKEN"
+	t.Setenv(c.TokenEnv, "fixture-token")
+	if _, e := Run(context.Background(), c); e == nil {
+		t.Fatal("HTTP token accepted")
+	}
+	c.Targets = []string{"https://localhost:1"}
+	t.Setenv(c.TokenEnv, "")
+	if _, e := Run(context.Background(), c); e == nil {
+		t.Fatal("missing token accepted")
+	}
+	if calls.Load() != 0 {
+		t.Fatal("validation performed network")
+	}
+}
+func TestMCPInventoryOnlyAndExactScope(t *testing.T) {
+	var mu sync.Mutex
+	methods := []string{}
+	paths := []string{}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		if r.Method == "OPTIONS" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.WriteHeader(204)
+			return
+		}
+		req := rpcRequest(t, r)
+		method, _ := req["method"].(string)
+		mu.Lock()
+		methods = append(methods, method)
+		mu.Unlock()
+		switch method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "fixture-session-identifier")
+			rpcResult(w, req["id"], initResult(map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}}))
+		case "notifications/initialized":
+			w.WriteHeader(202)
+		case "tools/list":
+			rpcResult(w, req["id"], map[string]any{"tools": []any{map[string]any{"name": "list_files", "inputSchema": map[string]any{"type": "object"}}}})
+		case "resources/list":
+			rpcResult(w, req["id"], map[string]any{"resources": []any{map[string]any{"name": "docs", "uri": "file:///safe"}}})
+		case "resources/templates/list":
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "error": map[string]any{"code": -32601, "message": "absent"}})
+		case "prompts/list":
+			rpcResult(w, req["id"], map[string]any{"prompts": []any{map[string]any{"name": "summarize"}}})
+		default:
+			t.Errorf("forbidden method %s", method)
+			w.WriteHeader(500)
+		}
+	}))
+	defer s.Close()
+	r := runOne(t, scanConfig(s.URL+"/private"))
+	if !r.Confirmed || r.Status != "complete" || r.Protocol != "mcp" || r.ServerName != "fixture" {
+		t.Fatalf("bad result %+v", r)
+	}
+	if len(r.Inventory.Tools) != 1 || len(r.Inventory.Resources) != 1 || len(r.Inventory.Prompts) != 1 || checkStatus(r, "resources/templates/list") != "skipped" {
+		t.Fatalf("bad inventory %+v", r)
+	}
+	if r.Metadata["session_id_length"] != 26 {
+		t.Errorf("session length metadata %v", r.Metadata)
+	}
+	if r.Headers["access-control-allow-origin"] != "*" || len(r.Findings) == 0 {
+		t.Fatal("observations not audited")
+	}
+	for _, p := range paths {
+		if p != "/private" {
+			t.Errorf("scope widened %s", p)
+		}
+	}
+	for _, m := range methods {
+		if strings.Contains(m, "call") || strings.Contains(m, "read") || strings.Contains(m, "get") {
+			t.Errorf("execution method %s", m)
+		}
+	}
+}
+func TestDiscoverOnlyInitializes(t *testing.T) {
+	calls := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != "POST" {
+			t.Errorf("discovery sent %s", r.Method)
+			return
+		}
+		q := rpcRequest(t, r)
+		switch q["method"] {
+		case "initialize":
+			rpcResult(w, q["id"], initResult(map[string]any{"tools": map[string]any{}}))
+		case "notifications/initialized":
+			w.WriteHeader(202)
+		default:
+			t.Errorf("discovery enumerated")
+		}
+	}))
+	defer s.Close()
+	c := scanConfig(s.URL)
+	c.Mode = "discover"
+	r := runOne(t, c)
+	if calls != 2 || !r.Confirmed || r.Status != "complete" || len(r.Findings) != 0 || r.Risk.Level != "not-assessed" {
+		t.Fatalf("bad discover result %+v calls %d", r, calls)
+	}
+}
+func TestPaginationPartialAndGlobalItemLimit(t *testing.T) {
+	for _, kind := range []string{"repeat", "limit", "malformed", "pages"} {
+		t.Run(kind, func(t *testing.T) {
+			pages := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "OPTIONS" {
+					w.WriteHeader(405)
+					return
+				}
+				q := rpcRequest(t, r)
+				switch q["method"] {
+				case "initialize":
+					rpcResult(w, q["id"], initResult(map[string]any{"tools": map[string]any{}, "resources": map[string]any{}}))
+				case "notifications/initialized":
+					w.WriteHeader(202)
+				case "tools/list":
+					pages++
+					result := map[string]any{"tools": []any{map[string]any{"name": "first", "inputSchema": map[string]any{"type": "object"}}}, "nextCursor": "again"}
+					if kind == "limit" {
+						delete(result, "nextCursor")
+					}
+					if kind == "malformed" && pages == 2 {
+						result = map[string]any{"tools": nil}
+					}
+					rpcResult(w, q["id"], result)
+				case "resources/list":
+					rpcResult(w, q["id"], map[string]any{"resources": []any{map[string]any{"name": "second", "uri": "file:///x"}}})
+				case "resources/templates/list":
+					rpcResult(w, q["id"], map[string]any{"resourceTemplates": []any{}})
+				}
+			}))
+			defer s.Close()
+			c := scanConfig(s.URL + "/mcp")
+			if kind == "limit" {
+				c.MaxItems = 1
+			}
+			if kind == "pages" {
+				c.MaxPages = 1
+			}
+			r := runOne(t, c)
+			if r.Status != "incomplete" || len(r.Inventory.Tools) < 1 || len(r.Errors) == 0 {
+				t.Fatalf("partial not retained %+v", r)
+			}
+			if kind == "limit" && len(r.Inventory.Tools)+len(r.Inventory.Resources) > 1 {
+				t.Fatal("global limit exceeded")
+			}
+			if pages > 2 {
+				t.Fatal("unbounded pagination")
+			}
+		})
+	}
+}
+func TestUnknownAndAuthenticationAreNotConfirmation(t *testing.T) {
+	for _, status := range []int{200, 401, 403} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			calls := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				w.Write([]byte(`{"message":"ordinary web service"}`))
+			}))
+			defer s.Close()
+			r := runOne(t, scanConfig(s.URL+"/unknown"))
+			if r.Confirmed || r.Status != "incomplete" || len(r.Errors) == 0 {
+				t.Fatalf("false confirmation %+v", r)
+			}
+			if status != 200 && (!r.AuthRequired || calls != 1) {
+				t.Fatalf("authentication retried %+v %d", r, calls)
+			}
+		})
+	}
+}
+func TestMetadataAndNoReferencedLinks(t *testing.T) {
+	cases := []struct {
+		name, body, protocol string
+		items, public        int
+	}{{"a2a", `{"name":"agent","version":"1","skills":[{"id":"help","name":"Help"}],"url":"http://127.0.0.1:1/execute","securitySchemes":{"bearer":{"type":"http"}}}`, "a2a", 1, 0}, {"openapi", `{"openapi":"3.1.0","info":{"title":"API","version":"1"},"security":[{"token":[]}],"paths":{"/safe":{"get":{}},"/public":{"post":{"security":[]}},"/optional":{"get":{"security":[{}, {"token":[]}]}},"/ref":{"$ref":"http://127.0.0.1:1/elsewhere"}}}`, "openapi", 3, 2}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.Method != "GET" || r.URL.Path != "/description.json" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(tc.body))
+			}))
+			defer s.Close()
+			r := runOne(t, scanConfig(s.URL+"/description.json"))
+			if !r.Confirmed || r.Protocol != tc.protocol || calls != 1 {
+				t.Fatalf("bad metadata %+v", r)
+			}
+			if tc.protocol == "a2a" {
+				if len(r.Inventory.Skills) != tc.items || r.Metadata["a2a_security_declared"] != false {
+					t.Fatalf("bad a2a %+v", r)
+				}
+			} else {
+				if len(r.Inventory.Operations) != tc.items || r.Metadata["openapi_unauthenticated_operations"] != tc.public {
+					t.Fatalf("bad OpenAPI %+v", r)
+				}
+			}
+		})
+	}
+}
+func TestMalformedMetadataNotClean(t *testing.T) {
+	for _, body := range []string{`{"name":"agent","version":"1","skills":null}`, `{"openapi":"3.1.0","info":{"title":"API","version":"1"},"paths":{"/x":{"get":true}}}`, `{"name":"agent","version":"1","skills":[{"id":"x"}]}`} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(body))
+		}))
+		r := runOne(t, scanConfig(s.URL+"/description.json"))
+		s.Close()
+		if r.Status != "incomplete" || len(r.Errors) == 0 {
+			t.Fatalf("malformed metadata clean %+v", r)
+		}
+	}
+}
+func TestGlobalLimiterAndResultOrder(t *testing.T) {
+	var mu sync.Mutex
+	times := []time.Time{}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		times = append(times, time.Now())
+		mu.Unlock()
+		q := rpcRequest(t, r)
+		if q["method"] == "initialize" {
+			rpcResult(w, q["id"], initResult(map[string]any{}))
+		} else {
+			w.WriteHeader(202)
+		}
+	}))
+	defer s.Close()
+	c := scanConfig(s.URL + "/one")
+	c.Targets = append(c.Targets, s.URL+"/two")
+	c.Mode = "discover"
+	rs, e := Run(context.Background(), c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(rs) != 2 || rs[0].Target != c.Targets[0] || rs[1].Target != c.Targets[1] {
+		t.Fatal("order changed")
+	}
+	for i := 1; i < len(times); i++ {
+		if times[i].Sub(times[i-1]) < 70*time.Millisecond {
+			t.Fatalf("global limiter absent %v", times)
+		}
+	}
+}

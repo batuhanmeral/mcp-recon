@@ -1,0 +1,122 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func run(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var out, err bytes.Buffer
+	code := Run(context.Background(), args, strings.NewReader(""), &out, &err)
+	return code, out.String(), err.String()
+}
+func TestHelpConfigAndRules(t *testing.T) {
+	for _, args := range [][]string{{"help"}, {"version"}, {"config", "init"}, {"rules"}} {
+		code, out, err := run(t, args...)
+		if code != 0 || out == "" || err != "" {
+			t.Fatalf("%v: %d %s %s", args, code, out, err)
+		}
+	}
+	_, out, _ := run(t, "config", "init")
+	var m map[string]any
+	if json.Unmarshal([]byte(out), &m) != nil || m["authorized"] != false {
+		t.Fatal("unsafe example config")
+	}
+}
+func TestUsageNeverMakesUnauthorizedRequest(t *testing.T) {
+	hits := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer s.Close()
+	for _, args := range [][]string{{"scan", "--target", s.URL}, {"scan", "--authorized", "--target", s.URL, "--interval", "1"}, {"scan", "--authorized", "--target", s.URL, "--fail-on", "wat"}, {"scan", "--authorized", "--target", s.URL, "extra"}} {
+		code, _, err := run(t, args...)
+		if code != 2 || err == "" {
+			t.Fatalf("%v: %d %q", args, code, err)
+		}
+	}
+	if hits != 0 {
+		t.Fatal("invalid CLI reached target")
+	}
+}
+func TestCLIIntegrationExitCodesAndPrivateReport(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "OPTIONS" {
+			w.WriteHeader(204)
+			return
+		}
+		var q struct {
+			ID     int    `json:"id"`
+			Method string `json:"method"`
+		}
+		json.NewDecoder(r.Body).Decode(&q)
+		if q.Method == "notifications/initialized" {
+			w.WriteHeader(202)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if q.Method == "initialize" {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}`, q.ID)
+			return
+		}
+		if q.Method != "tools/list" {
+			t.Errorf("unexpected method %s", q.Method)
+		}
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"search","inputSchema":{"type":"object","additionalProperties":false}}]}}`, q.ID)
+	}))
+	defer s.Close()
+	code, out, err := run(t, "scan", "--authorized", "--target", s.URL+"/mcp", "--interval", "100", "--format", "json", "--fail-on", "info")
+	if code != 1 || err != "" {
+		t.Fatalf("code=%d err=%s out=%s", code, err, out)
+	}
+	var envelope struct {
+		Results []struct {
+			Confirmed bool   `json:"confirmed"`
+			Status    string `json:"status"`
+		} `json:"results"`
+	}
+	if json.Unmarshal([]byte(out), &envelope) != nil || len(envelope.Results) != 1 || !envelope.Results[0].Confirmed || envelope.Results[0].Status != "complete" {
+		t.Fatal(out)
+	}
+	path := filepath.Join(t.TempDir(), "scan.json")
+	code, _, err = run(t, "scan", "--authorized", "--target", s.URL+"/mcp", "--mode", "discover", "--interval", "100", "--format", "json", "--output", path)
+	if code != 0 || err != "" {
+		t.Fatalf("%d %s", code, err)
+	}
+	st, e := os.Stat(path)
+	if e != nil || st.Mode().Perm() != 0600 {
+		t.Fatal("report not private")
+	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no", 503) }))
+	defer bad.Close()
+	code, _, _ = run(t, "scan", "--authorized", "--target", bad.URL+"/mcp", "--interval", "100")
+	if code != 3 {
+		t.Fatalf("incomplete exit %d", code)
+	}
+}
+func TestLocalNeverExecutesAndTargetsFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client.json")
+	marker := filepath.Join(dir, "must-not-exist")
+	os.WriteFile(path, []byte(fmt.Sprintf(`{"mcpServers":{"unsafe":{"command":"sh","args":["-c","touch %s"]}}}`, marker)), 0600)
+	code, out, err := run(t, "local", "--file", path, "--format", "json")
+	if code != 0 || err != "" || !strings.Contains(out, "local-mcp") {
+		t.Fatalf("%d %s %s", code, out, err)
+	}
+	if _, e := os.Stat(marker); !os.IsNotExist(e) {
+		t.Fatal("local command executed")
+	}
+	targets := filepath.Join(dir, "targets.txt")
+	os.WriteFile(targets, []byte("# scope\nhttp://127.0.0.1:1/mcp\n"), 0600)
+	code, _, _ = run(t, "scan", "--authorized", "--targets-file", targets, "--timeout", "1")
+	if code != 3 {
+		t.Fatalf("targets file exit %d", code)
+	}
+}
