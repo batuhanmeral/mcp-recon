@@ -712,3 +712,58 @@ func TestAddressPolicyFailureIsVisibleAndTerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoveryPreservesNegotiationAndFallbackErrors(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint(legacy), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					http.Error(w, "bad", 400)
+					return
+				}
+				req := rpcRequest(t, r)
+				if legacy && req["method"] == "server/discover" {
+					http.Error(w, "legacy", 400)
+					return
+				}
+				rpcResult(w, req["id"], map[string]any{})
+			}))
+			defer srv.Close()
+			cfg := scanConfig(srv.URL)
+			cfg.Paths = []string{"/"}
+			result := runOne(t, cfg)
+			joined := strings.Join(result.Errors, " ")
+			expected := "invalid MCP discovery result"
+			if legacy {
+				expected = "invalid MCP initialization result"
+			}
+			want := "discovery: / server/discover: " + expected + "; / GET: HTTP status 400"
+			if joined != want {
+				t.Fatalf("got %q want %q", joined, want)
+			}
+		})
+	}
+}
+
+func TestDiscoveryRetainsEarlierEndpointNegotiationError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.Error(w, "missing", 404)
+			return
+		}
+		if r.Method == "GET" {
+			http.Error(w, "bad", 400)
+			return
+		}
+		req := rpcRequest(t, r)
+		rpcResult(w, req["id"], map[string]any{})
+	}))
+	defer srv.Close()
+	cfg := scanConfig(srv.URL)
+	cfg.Paths = []string{"/other.json"}
+	result := runOne(t, cfg)
+	want := "discovery: / server/discover: invalid MCP discovery result; / GET: HTTP status 400; /other.json GET: HTTP status 404"
+	if got := strings.Join(result.Errors, " "); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}

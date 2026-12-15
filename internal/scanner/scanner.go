@@ -81,9 +81,24 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 		}
 	}
 	var lastErr error
+	var discoveryErrors []string
+	seenErrors := map[string]bool{}
+	recordError := func(endpoint, stage string, err error) error {
+		u, _ := url.Parse(endpoint)
+		path := u.EscapedPath()
+		if path == "" {
+			path = "/"
+		}
+		message := path + " " + stage + ": " + strings.Join(strings.Fields(err.Error()), " ")
+		if !seenErrors[message] {
+			discoveryErrors = append(discoveryErrors, message)
+			seenErrors[message] = true
+		}
+		return errors.New(strings.Join(discoveryErrors, "; "))
+	}
 	for _, endpoint := range candidates {
 		if ctx.Err() != nil {
-			lastErr = ctx.Err()
+			lastErr = recordError(endpoint, "discovery", ctx.Err())
 			break
 		}
 		r.Endpoint = canonicalEndpoint(endpoint)
@@ -133,24 +148,24 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 				}
 				return
 			}
-			lastErr = err
+			lastErr = recordError(endpoint, "server/discover", err)
 			var rpcErr *transport.RPCError
 			var httpErr *transport.HTTPError
 			if errors.As(err, &rpcErr) && (rpcErr.Code == -32020 || rpcErr.Code == -32021 || rpcErr.Code == -32022 || (errors.As(err, &httpErr) && httpErr.Status == 404)) {
-				failure(&r, "server/discover", err)
+				failure(&r, "server/discover", lastErr)
 				return
 			}
 			if authenticationError(&r, err) || errors.Is(err, transport.ErrAddressPolicy) {
-				failure(&r, "discovery", err)
+				failure(&r, "discovery", lastErr)
 				return
 			}
 		}
 		obs, err := client.Metadata(ctx, endpoint)
 		observation(&r, obs)
 		if err != nil {
-			lastErr = err
+			lastErr = recordError(endpoint, "GET", err)
 			if authenticationError(&r, err) || errors.Is(err, transport.ErrAddressPolicy) {
-				failure(&r, "discovery", err)
+				failure(&r, "discovery", lastErr)
 				return
 			}
 			continue
@@ -159,7 +174,7 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 		if recognized {
 			r.Authenticated = token != ""
 			if err != nil {
-				failure(&r, "metadata", err)
+				failure(&r, "metadata", recordError(endpoint, "GET", err))
 			} else {
 				r.Status = "complete"
 				check(&r, "metadata", "passed", "Protocol descriptor validated without following referenced URLs.")
@@ -167,9 +182,9 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 			return
 		}
 		if err != nil {
-			lastErr = err
+			lastErr = recordError(endpoint, "GET", err)
 		} else {
-			lastErr = errors.New("response does not identify a supported protocol")
+			lastErr = recordError(endpoint, "GET", errors.New("response does not identify a supported protocol"))
 		}
 	}
 	if lastErr == nil {
