@@ -89,7 +89,7 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 		r.Endpoint = canonicalEndpoint(endpoint)
 		candidateURL, _ := url.Parse(endpoint)
 		if !strings.HasSuffix(strings.ToLower(candidateURL.Path), ".json") {
-			init, err := client.Initialize(ctx, endpoint)
+			init, err := client.Negotiate(ctx, endpoint)
 			observation(&r, client.Last)
 			if err == nil {
 				r.Confirmed = true
@@ -104,13 +104,17 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 				if init.SessionLength > 0 {
 					r.Metadata["session_id_length"] = init.SessionLength
 				}
-				check(&r, "initialize", "passed", "MCP initialization response validated.")
-				if err = client.Initialized(ctx); err != nil {
-					observation(&r, client.Last)
-					failure(&r, "notifications/initialized", err)
-					return
+				if init.Stateless {
+					check(&r, "server/discover", "passed", "Stateless MCP discovery response validated.")
+				} else {
+					check(&r, "initialize", "passed", "MCP initialization response validated.")
+					if err = client.Initialized(ctx); err != nil {
+						observation(&r, client.Last)
+						failure(&r, "notifications/initialized", err)
+						return
+					}
+					check(&r, "notifications/initialized", "passed", "Initialization notification accepted.")
 				}
-				check(&r, "notifications/initialized", "passed", "Initialization notification accepted.")
 				if cfg.Mode == "discover" {
 					return
 				}
@@ -130,6 +134,12 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 				return
 			}
 			lastErr = err
+			var rpcErr *transport.RPCError
+			var httpErr *transport.HTTPError
+			if errors.As(err, &rpcErr) && (rpcErr.Code == -32020 || rpcErr.Code == -32021 || rpcErr.Code == -32022 || (errors.As(err, &httpErr) && httpErr.Status == 404)) {
+				failure(&r, "server/discover", err)
+				return
+			}
 			if authenticationError(&r, err) {
 				failure(&r, "discovery", err)
 				return

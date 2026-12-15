@@ -15,7 +15,8 @@ also audits local MCP client configuration files offline.
 
 It **does**:
 
-- Run the MCP `initialize` handshake over Streamable HTTP (JSON and SSE responses).
+- Discover MCP servers over Streamable HTTP (JSON and SSE responses), using
+  stateless `server/discover` first and the legacy `initialize` handshake when needed.
 - List tools, resources, resource templates and prompts (with pagination and hard limits).
 - Fetch A2A agent cards and OpenAPI/Swagger descriptors with a single `GET`.
 - Send one CORS preflight (`OPTIONS`) with an untrusted `Origin`.
@@ -202,9 +203,13 @@ The `local` command adds `local-plaintext-credentials` (high),
 
 ## Limitations
 
-- MCP protocol versions `2025-03-26`, `2025-06-18` and `2025-11-25` over
-  Streamable HTTP are supported. The session-less `2026-07-28` revision, legacy
-  HTTP+SSE, WebSocket and stdio servers are not actively enumerated.
+- MCP protocol versions `2025-03-26`, `2025-06-18`, `2025-11-25` and stateless
+  `2026-07-28` over Streamable HTTP are supported. A modern discovery probe adds
+  one request for legacy servers; discovery, fallback, pagination and CORS all
+  count against `--max-requests`. Modern requests carry client metadata without
+  sessions or initialization notifications. Recognized modern protocol errors
+  are reported instead of downgrading. Legacy HTTP+SSE, WebSocket and stdio
+  servers are not actively enumerated.
 - Capability findings are based on names, descriptions and schemas. Nothing is
   executed, so runtime authorization and input handling are not tested.
 - OpenAPI `$ref` path items are not resolved, and referenced URLs are never fetched.

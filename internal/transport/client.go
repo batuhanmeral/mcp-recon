@@ -68,15 +68,37 @@ type Observation struct {
 	TLS     *model.TLS
 	Body    json.RawMessage
 }
+
+// Supported versions are defined here, newest first in each era.
+const modernVersion = "2026-07-28"
+
+var legacyVersions = [...]string{"2025-11-25", "2025-06-18", "2025-03-26"}
+
 type Initialization struct {
+	Stateless                                    bool
 	Name, Version, ProtocolVersion, Instructions string
 	Capabilities                                 map[string]any
 	SessionLength                                int
 	Observation                                  Observation
 }
-type HTTPError struct{ Status int }
+type HTTPError struct {
+	Status int
+	RPC    *RPCError
+}
 
-func (e *HTTPError) Error() string { return fmt.Sprintf("HTTP status %d", e.Status) }
+func (e *HTTPError) Unwrap() error {
+	if e.RPC != nil {
+		return e.RPC
+	}
+	return nil
+}
+
+func (e *HTTPError) Error() string {
+	if e.RPC != nil {
+		return fmt.Sprintf("HTTP status %d: %s", e.Status, e.RPC)
+	}
+	return fmt.Sprintf("HTTP status %d", e.Status)
+}
 
 type RPCError struct{ Code int }
 
@@ -246,8 +268,32 @@ func (c *Client) request(ctx context.Context, raw, method string, payload []byte
 	}
 	c.Last = observe(resp)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		resp.Body.Close()
-		return nil, &HTTPError{Status: resp.StatusCode}
+		defer resp.Body.Close()
+		he := &HTTPError{Status: resp.StatusCode}
+		// Modern HTTP errors carry protocol evidence. Inspect only bounded JSON
+		// bodies on RPC POSTs; authentication and redirect semantics stay HTTP.
+		if c.version == modernVersion && method == http.MethodPost && (resp.StatusCode == 400 || resp.StatusCode == 404) {
+			typ, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+			if typ == "application/json" {
+				body, err := readBounded(resp.Body, c.opts.MaxBodyBytes)
+				if err != nil {
+					return nil, err
+				}
+				// A server may reject headers before extracting the request ID.
+				// Accept null only on this non-success HTTP error path.
+				var envelope map[string]json.RawMessage
+				if json.Unmarshal(body, &envelope) == nil && bytes.Equal(bytes.TrimSpace(envelope["id"]), []byte("null")) {
+					envelope["id"] = json.RawMessage(strconv.Itoa(c.sequence))
+					body, _ = json.Marshal(envelope)
+				}
+				_, _, err = decodeRPC(body, c.sequence, false)
+				var re *RPCError
+				if errors.As(err, &re) {
+					he.RPC = re
+				}
+			}
+		}
+		return nil, he
 	}
 	return resp, nil
 }
@@ -309,12 +355,87 @@ func (c *Client) CORS(ctx context.Context) (Observation, error) {
 	resp.Body.Close()
 	return c.Last, nil
 }
+func supportedLegacy(version string) bool {
+	for _, v := range legacyVersions {
+		if v == version {
+			return true
+		}
+	}
+	return false
+}
+
+// Negotiate follows the 2026-07-28 HTTP binding and mcp 2.3.0's auto
+// client: one server/discover probe first saves the legacy handshake on
+// modern/dual-era servers and supplies identity, capabilities and instructions.
+// Unlike the SDK's broad RPC-error fallback, recognized modern errors are
+// terminal per the HTTP spec: do not hide header/capability/version failures
+// with a downgrade. We support one modern revision, so retrying it is pointless.
+// Every probe and legacy fallback uses the same request budget and scope.
+func (c *Client) Negotiate(ctx context.Context, endpoint string) (Initialization, error) {
+	c.endpoint, c.session, c.version = "", "", ""
+	canonicalEndpoint, err := c.scoped(endpoint)
+	if err != nil {
+		return Initialization{}, err
+	}
+	c.endpoint, c.version = canonicalEndpoint, modernVersion
+	b, _, err := c.rpc(ctx, endpoint, "server/discover", map[string]any{})
+	if err != nil {
+		c.endpoint, c.version = "", ""
+		var re *RPCError
+		var he *HTTPError
+		if errors.As(err, &re) && (re.Code == -32020 || re.Code == -32021 || re.Code == -32022) {
+			return Initialization{}, err
+		}
+		if errors.As(err, &he) {
+			// Streamable HTTP backward compatibility: only a 400 without a
+			// recognized modern error identifies a legacy session-based
+			// server. Plain 404/405 means legacy HTTP+SSE (not enumerated)
+			// or no MCP endpoint, where initialize would only waste budget.
+			if he.Status != 400 {
+				return Initialization{}, err
+			}
+		} else if !errors.As(err, &re) || (re.Code != -32601 && re.Code != -32600) {
+			return Initialization{}, err
+		}
+		return c.Initialize(ctx, endpoint)
+	}
+	var v struct {
+		ResultType        string         `json:"resultType"`
+		SupportedVersions []string       `json:"supportedVersions"`
+		Capabilities      map[string]any `json:"capabilities"`
+		Instructions      string         `json:"instructions"`
+		Meta              struct {
+			ServerInfo struct {
+				Name    string  `json:"name"`
+				Version *string `json:"version"`
+			} `json:"io.modelcontextprotocol/serverInfo"`
+		} `json:"_meta"`
+	}
+	// No session is adopted, even if a peer erroneously returns its header.
+	c.endpoint, c.version = "", ""
+	if json.Unmarshal(b, &v) != nil || v.ResultType != "complete" || v.Capabilities == nil || v.Meta.ServerInfo.Name == "" || v.Meta.ServerInfo.Version == nil {
+		return Initialization{}, errors.New("invalid MCP discovery result")
+	}
+	for _, version := range v.SupportedVersions {
+		if version == modernVersion {
+			c.endpoint, c.version = canonicalEndpoint, modernVersion
+			return Initialization{Stateless: true, Name: v.Meta.ServerInfo.Name, Version: *v.Meta.ServerInfo.Version, ProtocolVersion: modernVersion, Capabilities: v.Capabilities, Instructions: v.Instructions, Observation: c.Last}, nil
+		}
+	}
+	for _, version := range v.SupportedVersions {
+		if supportedLegacy(version) {
+			return c.Initialize(ctx, endpoint)
+		}
+	}
+	return Initialization{}, errors.New("unsupported negotiated MCP version")
+}
+
 func (c *Client) Initialize(ctx context.Context, endpoint string) (Initialization, error) {
 	// Candidate failure must never carry a previous endpoint's session.
 	c.endpoint = ""
 	c.session = ""
 	c.version = ""
-	b, resp, e := c.rpc(ctx, endpoint, "initialize", map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "mcp-recon", "version": model.Version}})
+	b, resp, e := c.rpc(ctx, endpoint, "initialize", map[string]any{"protocolVersion": legacyVersions[0], "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "mcp-recon", "version": model.Version}})
 	if e != nil {
 		return Initialization{}, e
 	}
@@ -332,9 +453,7 @@ func (c *Client) Initialize(ctx context.Context, endpoint string) (Initializatio
 	if e = json.Unmarshal(b, &v); e != nil || v.Capabilities == nil || v.ServerInfo.Name == "" || v.ServerInfo.Version == nil {
 		return Initialization{}, errors.New("invalid MCP initialization result")
 	}
-	switch v.ProtocolVersion {
-	case "2025-11-25", "2025-06-18", "2025-03-26":
-	default:
+	if !supportedLegacy(v.ProtocolVersion) {
 		return Initialization{}, errors.New("unsupported negotiated MCP version")
 	}
 	session := resp.Header.Get("Mcp-Session-Id")
@@ -354,6 +473,9 @@ func (c *Client) Initialize(ctx context.Context, endpoint string) (Initializatio
 func (c *Client) Initialized(ctx context.Context) error {
 	if c.endpoint == "" {
 		return errors.New("MCP not initialized")
+	}
+	if c.version == modernVersion {
+		return nil
 	}
 	b := []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	resp, e := c.request(ctx, c.endpoint, http.MethodPost, b, nil)
@@ -378,21 +500,38 @@ func (c *Client) List(ctx context.Context, method, cursor string) (json.RawMessa
 	if len(cursor) > 4096 {
 		return nil, errors.New("pagination cursor too long")
 	}
-	p := map[string]string{}
+	p := map[string]any{}
 	if cursor != "" {
 		p["cursor"] = cursor
 	}
 	b, _, e := c.rpc(ctx, c.endpoint, method, p)
+	if e == nil && c.version == modernVersion {
+		var result struct {
+			ResultType string `json:"resultType"`
+		}
+		if json.Unmarshal(b, &result) != nil || result.ResultType != "complete" {
+			return nil, errors.New("modern inventory result is not complete")
+		}
+	}
 	return b, e
 }
-func (c *Client) rpc(ctx context.Context, endpoint, method string, params any) (json.RawMessage, *http.Response, error) {
+func (c *Client) rpc(ctx context.Context, endpoint, method string, params map[string]any) (json.RawMessage, *http.Response, error) {
+	h := http.Header{}
+	if c.version == modernVersion {
+		params["_meta"] = map[string]any{
+			"io.modelcontextprotocol/protocolVersion":    modernVersion,
+			"io.modelcontextprotocol/clientInfo":         map[string]string{"name": "mcp-recon", "version": model.Version},
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+		}
+		h.Set("Mcp-Method", method)
+	}
 	c.sequence++
 	id := c.sequence
 	b, e := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if e != nil {
 		return nil, nil, e
 	}
-	resp, e := c.request(ctx, endpoint, http.MethodPost, b, nil)
+	resp, e := c.request(ctx, endpoint, http.MethodPost, b, h)
 	if e != nil {
 		return nil, nil, e
 	}

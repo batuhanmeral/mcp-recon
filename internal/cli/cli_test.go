@@ -57,6 +57,11 @@ func TestCLIIntegrationExitCodesAndPrivateReport(t *testing.T) {
 			Method string `json:"method"`
 		}
 		json.NewDecoder(r.Body).Decode(&q)
+		switch q.Method {
+		case "server/discover":
+			w.WriteHeader(400)
+			return
+		}
 		if q.Method == "notifications/initialized" {
 			w.WriteHeader(202)
 			return

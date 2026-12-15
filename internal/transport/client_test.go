@@ -214,3 +214,168 @@ func TestSSEStandardLineEndings(t *testing.T) {
 		}
 	}
 }
+
+func modernDiscoveryResult() string {
+	return `{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"fixture","version":""}}}`
+}
+
+func TestModernListingsAndNoPeerExecution(t *testing.T) {
+	calls := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var q struct {
+			ID     int
+			Method string
+			Params map[string]any
+		}
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			t.Error(err)
+		}
+		if r.Header.Get("Mcp-Method") != q.Method || r.Header.Get("MCP-Protocol-Version") != "2026-07-28" || r.Header.Get("Mcp-Session-Id") != "" {
+			t.Error("invalid headers")
+		}
+		if _, ok := q.Params["_meta"].(map[string]any); !ok {
+			t.Error("missing per-request metadata")
+		}
+		if q.Method == "server/discover" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, q.ID, modernDiscoveryResult())
+			return
+		}
+		if q.Method != "tools/list" || q.Params["cursor"] != "next" {
+			t.Errorf("unexpected RPC: %+v", q)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"elicitation/create\",\"id\":99}\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n")
+		fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"resultType\":\"complete\",\"tools\":[]}}\n\n", q.ID)
+	}))
+	defer s.Close()
+	c, _ := New(options(s.URL))
+	defer c.Close()
+	if _, err := c.Negotiate(context.Background(), s.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Initialized(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"tools/call", "resources/read", "prompts/get", "subscriptions/listen", "server/discover", "sampling/createMessage"} {
+		if _, err := c.List(context.Background(), method, ""); err == nil {
+			t.Errorf("allowed %s", method)
+		}
+	}
+	if _, err := c.List(context.Background(), "tools/list", "next"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || c.Requests() != 2 {
+		t.Fatalf("unexpected requests: %d", calls)
+	}
+}
+
+func TestNegotiationFallbackAndBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		status, code, budget, want int
+	}{
+		// Per the 2026-07-28 Streamable HTTP backward-compatibility rules only a
+		// 400 without a recognized modern error leads to initialize; a plain
+		// 404/405 points at legacy HTTP+SSE (unsupported) or a non-MCP path,
+		// so a fallback would only spend another request.
+		{"legacy400", 400, 0, 4, 2}, {"plain404", 404, 0, 4, 1}, {"plain405", 405, 0, 4, 1},
+		{"legacyMethod", 200, -32601, 4, 2}, {"legacyInvalid", 400, -32600, 4, 2},
+		{"budgetOne", 400, 0, 1, 1}, {"headerMismatch", 400, -32020, 4, 1},
+		{"missingCapability", 400, -32021, 4, 1}, {"unsupportedVersion", 400, -32022, 4, 1},
+		{"modernMethod", 404, -32601, 4, 1}, {"auth", 401, 0, 4, 1}, {"forbidden", 403, 0, 4, 1},
+		{"overload", 429, 0, 4, 1}, {"serverFailure", 500, 0, 4, 1}, {"redirect", 307, 0, 4, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				var q struct {
+					ID     int
+					Method string
+					Params map[string]any
+				}
+				json.NewDecoder(r.Body).Decode(&q)
+				if calls == 1 {
+					if q.Method != "server/discover" {
+						t.Errorf("probe=%s", q.Method)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					if tc.code != 0 {
+						fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":%d,"message":"fixture","data":{"supported":["2099-01-01"]}}}`, q.ID, tc.code)
+					}
+					return
+				}
+				if q.Method != "initialize" || r.Header.Get("MCP-Protocol-Version") != "" || r.Header.Get("Mcp-Session-Id") != "" || q.Params["_meta"] != nil {
+					t.Errorf("bad fallback: %+v", q)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"old","version":"1"},"capabilities":{}}}`, q.ID)
+			}))
+			defer s.Close()
+			o := options(s.URL)
+			o.MaxRequests = tc.budget
+			c, _ := New(o)
+			defer c.Close()
+			v, err := c.Negotiate(context.Background(), s.URL)
+			if calls != tc.want || c.Requests() != tc.want {
+				t.Errorf("calls=%d requests=%d", calls, c.Requests())
+			}
+			if tc.want == 2 {
+				if err != nil || v.ProtocolVersion != "2025-03-26" {
+					t.Errorf("fallback=%+v %v", v, err)
+				}
+			} else if err == nil {
+				t.Error("failure accepted")
+			}
+		})
+	}
+}
+
+func TestModernHTTPErrorWithNullIDDoesNotDowngrade(t *testing.T) {
+	calls := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(400)
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":null,"error":{"code":-32020,"message":"missing header"}}`)
+	}))
+	defer s.Close()
+	c, _ := New(options(s.URL))
+	defer c.Close()
+	_, err := c.Negotiate(context.Background(), s.URL)
+	if err == nil || calls != 1 {
+		t.Fatalf("err=%v calls=%d", err, calls)
+	}
+}
+
+func TestModernListRequiresCompleteResult(t *testing.T) {
+	for _, result := range []string{`{"tools":[]}`, `{"resultType":"input_required","tools":[],"inputRequests":[]}`} {
+		t.Run(result, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var q struct {
+					ID     int
+					Method string
+				}
+				json.NewDecoder(r.Body).Decode(&q)
+				w.Header().Set("Content-Type", "application/json")
+				body := result
+				if q.Method == "server/discover" {
+					body = modernDiscoveryResult()
+				}
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, q.ID, body)
+			}))
+			defer s.Close()
+			c, _ := New(options(s.URL))
+			defer c.Close()
+			if _, err := c.Negotiate(context.Background(), s.URL); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.List(context.Background(), "tools/list", ""); err == nil {
+				t.Fatal("non-complete modern result accepted")
+			}
+		})
+	}
+}

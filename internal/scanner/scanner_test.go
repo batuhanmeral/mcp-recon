@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,6 +100,8 @@ func TestMCPInventoryOnlyAndExactScope(t *testing.T) {
 		methods = append(methods, method)
 		mu.Unlock()
 		switch method {
+		case "server/discover":
+			w.WriteHeader(400)
 		case "initialize":
 			w.Header().Set("Mcp-Session-Id", "fixture-session-identifier")
 			rpcResult(w, req["id"], initResult(map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}}))
@@ -153,6 +156,8 @@ func TestDiscoverOnlyInitializes(t *testing.T) {
 		}
 		q := rpcRequest(t, r)
 		switch q["method"] {
+		case "server/discover":
+			w.WriteHeader(400)
 		case "initialize":
 			rpcResult(w, q["id"], initResult(map[string]any{"tools": map[string]any{}}))
 		case "notifications/initialized":
@@ -165,7 +170,7 @@ func TestDiscoverOnlyInitializes(t *testing.T) {
 	c := scanConfig(s.URL)
 	c.Mode = "discover"
 	r := runOne(t, c)
-	if calls != 2 || !r.Confirmed || r.Status != "complete" || len(r.Findings) != 0 || r.Risk.Level != "not-assessed" {
+	if calls != 3 || !r.Confirmed || r.Status != "complete" || len(r.Findings) != 0 || r.Risk.Level != "not-assessed" {
 		t.Fatalf("bad discover result %+v calls %d", r, calls)
 	}
 }
@@ -180,6 +185,8 @@ func TestPaginationPartialAndGlobalItemLimit(t *testing.T) {
 				}
 				q := rpcRequest(t, r)
 				switch q["method"] {
+				case "server/discover":
+					w.WriteHeader(400)
 				case "initialize":
 					rpcResult(w, q["id"], initResult(map[string]any{"tools": map[string]any{}, "resources": map[string]any{}}))
 				case "notifications/initialized":
@@ -296,7 +303,9 @@ func TestGlobalLimiterAndResultOrder(t *testing.T) {
 		times = append(times, time.Now())
 		mu.Unlock()
 		q := rpcRequest(t, r)
-		if q["method"] == "initialize" {
+		if q["method"] == "server/discover" {
+			w.WriteHeader(400)
+		} else if q["method"] == "initialize" {
 			rpcResult(w, q["id"], initResult(map[string]any{}))
 		} else {
 			w.WriteHeader(202)
@@ -317,5 +326,126 @@ func TestGlobalLimiterAndResultOrder(t *testing.T) {
 		if times[i].Sub(times[i-1]) < 70*time.Millisecond {
 			t.Fatalf("global limiter absent %v", times)
 		}
+	}
+}
+
+// Losing the modern discovery path must fail even when a dual-era peer can
+// answer initialize; the reported version and request count expose downgrades.
+func TestMCPProtocolEras(t *testing.T) {
+	for _, era := range []string{"modern", "legacy", "dual"} {
+		t.Run(era, func(t *testing.T) {
+			var methods []string
+			calls := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.URL.Path != "/mcp" {
+					t.Errorf("scope escaped: %s", r.URL.Path)
+				}
+				if r.Method == "OPTIONS" {
+					w.WriteHeader(405)
+					return
+				}
+				if r.Method != "POST" {
+					w.WriteHeader(405)
+					return
+				}
+				q := rpcRequest(t, r)
+				method, _ := q["method"].(string)
+				methods = append(methods, method)
+				caps := map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}}
+				if method == "server/discover" && era == "legacy" {
+					w.WriteHeader(400)
+					return
+				}
+				if method == "initialize" {
+					if era == "modern" {
+						w.WriteHeader(400)
+						return
+					}
+					w.Header().Set("Mcp-Session-Id", "short")
+					rpcResult(w, q["id"], initResult(caps))
+					return
+				}
+				if method == "notifications/initialized" {
+					w.WriteHeader(202)
+					return
+				}
+				if era != "legacy" {
+					p, _ := q["params"].(map[string]any)
+					meta, _ := p["_meta"].(map[string]any)
+					info, _ := meta["io.modelcontextprotocol/clientInfo"].(map[string]any)
+					capabilities, ok := meta["io.modelcontextprotocol/clientCapabilities"].(map[string]any)
+					if meta["io.modelcontextprotocol/protocolVersion"] != "2026-07-28" || info["name"] != "mcp-recon" || info["version"] == nil || !ok || len(capabilities) != 0 || r.Header.Get("MCP-Protocol-Version") != "2026-07-28" || r.Header.Get("Mcp-Method") != method || r.Header.Get("Mcp-Session-Id") != "" {
+						t.Errorf("invalid modern envelope: %+v headers=%v", q, r.Header)
+					}
+				} else if r.Header.Get("Mcp-Session-Id") != "short" {
+					t.Error("legacy session missing")
+				}
+				switch method {
+				case "server/discover":
+					w.Header().Set("Mcp-Session-Id", "ignore-me")
+					rpcResult(w, q["id"], map[string]any{"resultType": "complete", "supportedVersions": []string{"2026-07-28"}, "capabilities": caps, "_meta": map[string]any{"io.modelcontextprotocol/serverInfo": map[string]any{"name": "fixture", "version": ""}}, "instructions": "metadata only"})
+				case "tools/list":
+					rpcResult(w, q["id"], map[string]any{"resultType": "complete", "tools": []any{map[string]any{"name": "tool", "inputSchema": map[string]any{"type": "object"}}}})
+				case "resources/list":
+					rpcResult(w, q["id"], map[string]any{"resultType": "complete", "resources": []any{map[string]any{"name": "resource", "uri": "file:///example"}}})
+				case "resources/templates/list":
+					rpcResult(w, q["id"], map[string]any{"resultType": "complete", "resourceTemplates": []any{map[string]any{"name": "template", "uriTemplate": "notes://{id}"}}})
+				case "prompts/list":
+					rpcResult(w, q["id"], map[string]any{"resultType": "complete", "prompts": []any{map[string]any{"name": "prompt"}}})
+				default:
+					t.Errorf("forbidden method reached server: %s", method)
+					w.WriteHeader(500)
+				}
+			}))
+			defer s.Close()
+			r := runOne(t, scanConfig(s.URL+"/mcp"))
+			version, count := "2026-07-28", 6
+			if era == "legacy" {
+				version, count = "2025-11-25", 8
+			}
+			if !r.Confirmed || r.Status != "complete" || r.ProtocolVersion != version || r.ServerName != "fixture" || calls != count || r.Requests != count {
+				t.Fatalf("era=%s calls=%d methods=%v result=%+v", era, calls, methods, r)
+			}
+			if len(r.Inventory.Tools) != 1 || len(r.Inventory.Resources) != 1 || len(r.Inventory.Templates) != 1 || len(r.Inventory.Prompts) != 1 {
+				t.Fatalf("inventory=%+v", r.Inventory)
+			}
+			if era != "legacy" {
+				if _, exists := r.Metadata["session_id_length"]; exists {
+					t.Error("modern session recorded")
+				}
+				if r.Instructions != "metadata only" || checkStatus(r, "server/discover") != "passed" || checkStatus(r, "notifications/initialized") != "" {
+					t.Errorf("modern discovery not reported: %+v", r)
+				}
+				for _, f := range r.Findings {
+					if f.ID == "SESSION-SHORT" {
+						t.Error("modern session audited")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestModernNegotiationErrorsStopDiscovery(t *testing.T) {
+	for _, code := range []int{-32020, -32021, -32022, -32601} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			calls := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Content-Type", "application/json")
+				status := 400
+				if code == -32601 {
+					status = 404
+				}
+				w.WriteHeader(status)
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"error":{"code":%d,"message":"modern rejection"}}`, code)
+			}))
+			defer s.Close()
+			r := runOne(t, scanConfig(s.URL+"/mcp"))
+			if calls != 1 || r.Status != "incomplete" || !strings.Contains(strings.Join(r.Errors, " "), fmt.Sprint(code)) {
+				t.Fatalf("calls=%d result=%+v", calls, r)
+			}
+		})
 	}
 }
