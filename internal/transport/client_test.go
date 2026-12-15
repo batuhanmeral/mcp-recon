@@ -2,8 +2,11 @@ package transport
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -194,12 +197,12 @@ func TestMalformedMCPAndCancelledRateWait(t *testing.T) {
 	}
 }
 func TestAddressPolicy(t *testing.T) {
-	for _, ip := range []string{"169.254.169.254", "0.0.0.0", "224.0.0.1", "fe80::1", "::ffff:169.254.169.254"} {
+	for _, ip := range []string{"169.254.169.254", "0.0.0.0", "224.0.0.1", "fe80::1", "::ffff:169.254.169.254", "fd00:ec2::254", "fd20:ce::254", "100.100.100.200", "0.1.2.3", "0.255.255.255", "240.0.0.1", "255.255.255.255", "198.18.0.1", "198.19.255.255", "64:ff9b::a9fe:a9fe", "64:ff9b::f000:1", "64:ff9b:1:a9fe:a9:fe00::", "64:ff9b:1:a9fe:a9:fe00:808:808", "64:ff9b:1::a9fe:a9fe", "64:ff9b:1:808:8:800::", "64:ff9b:1:a00:0:100::", "2002:a9fe:a9fe::1", "2002:6464:64c8::1", "::a9fe:a9fe", "::ffff:100.100.100.200", "::c612:1", "::", "ff02::1", "invalid"} {
 		if SafeAddress(ip) {
 			t.Errorf("unsafe address %s", ip)
 		}
 	}
-	for _, ip := range []string{"127.0.0.1", "::1", "10.0.0.1", "192.168.1.1", "8.8.8.8"} {
+	for _, ip := range []string{"127.0.0.1", "::1", "10.0.0.1", "192.168.1.1", "172.16.1.1", "8.8.8.8", "100.64.0.1", "100.100.100.199", "100.100.100.201", "198.17.255.255", "198.20.0.0", "fd00::1", "fd00:ec2::253", "fd20:ce::253", "fc00::1", "2001:4860:4860::8888", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::808:808", "64:ff9b::808:808", "64:ff9b::a00:1", "2002:808:808::1", "2002:c0a8:101::1"} {
 		if !SafeAddress(ip) {
 			t.Errorf("safe authorized address blocked %s", ip)
 		}
@@ -377,5 +380,225 @@ func TestModernListRequiresCompleteResult(t *testing.T) {
 				t.Fatal("non-complete modern result accepted")
 			}
 		})
+	}
+}
+
+func TestAddressPolicyDenialIsTerminalAndDoesNotSpendRequests(t *testing.T) {
+	// This literal is already rejected by the old policy, so the regression
+	// never connects to a metadata endpoint even before the fix.
+	target := "http://169.254.169.254/mcp"
+	o := options(target)
+	o.MaxRequests = 1
+	c, err := New(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := 0; i < 3; i++ {
+		_, err = c.Metadata(context.Background(), target)
+		if err == nil || !strings.Contains(err.Error(), "address policy") {
+			t.Errorf("attempt %d: policy rejection masked: %v", i, err)
+		}
+	}
+	if c.Requests() != 0 {
+		t.Fatalf("rejected address spent %d request slots", c.Requests())
+	}
+}
+
+// startDNS serves A queries for any name with answer from a local UDP
+// fixture and swaps net.DefaultResolver for the test. With silent set, it
+// reads queries but never replies. No external DNS is involved.
+func startDNS(t *testing.T, answer [4]byte, silent bool, extra ...[4]byte) *atomic.Int32 {
+	t.Helper()
+	dns, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queries atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := dns.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			queries.Add(1)
+			if silent || n < 17 {
+				continue
+			}
+			end := 12
+			for end < n && buf[end] != 0 {
+				end += int(buf[end]) + 1
+			}
+			if end+5 > n {
+				continue
+			}
+			end += 5
+			qtype := binary.BigEndian.Uint16(buf[end-4 : end-2])
+			response := append([]byte(nil), buf[:end]...)
+			binary.BigEndian.PutUint16(response[2:4], 0x8180)
+			binary.BigEndian.PutUint16(response[6:8], 0)
+			binary.BigEndian.PutUint16(response[8:10], 0)
+			binary.BigEndian.PutUint16(response[10:12], 0)
+			if qtype == 1 {
+				binary.BigEndian.PutUint16(response[6:8], uint16(1+len(extra)))
+				response = append(response, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, answer[0], answer[1], answer[2], answer[3])
+				for _, ip := range extra {
+					response = append(response, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, ip[0], ip[1], ip[2], ip[3])
+				}
+			}
+			_, _ = dns.WriteTo(response, addr)
+		}
+	}()
+	original := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp", dns.LocalAddr().String())
+	}}
+	t.Cleanup(func() {
+		net.DefaultResolver = original
+		dns.Close()
+		<-done
+	})
+	return &queries
+}
+
+func TestDNSAddressPolicyDenial(t *testing.T) {
+	queries := startDNS(t, [4]byte{169, 254, 169, 254}, false)
+	target := "http://policy-fixture.invalid/mcp"
+	c, err := New(options(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := 0; i < 3; i++ {
+		_, err := c.Metadata(context.Background(), target)
+		if err == nil || !strings.Contains(err.Error(), "address policy") {
+			t.Errorf("DNS policy rejection masked: %v", err)
+		}
+	}
+	if c.Requests() != 0 || queries.Load() < 1 || queries.Load() > 2 {
+		t.Fatalf("requests=%d DNS queries=%d", c.Requests(), queries.Load())
+	}
+}
+
+func TestDNSResolutionHonorsTimeout(t *testing.T) {
+	startDNS(t, [4]byte{127, 0, 0, 1}, true)
+	target := "http://slow-dns.invalid/mcp"
+	o := options(target)
+	o.Timeout = 100 * time.Millisecond
+	c, err := New(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	begin := time.Now()
+	_, err = c.Metadata(context.Background(), target)
+	if err == nil || time.Since(begin) > time.Second {
+		t.Fatalf("DNS lookup ignored the request timeout: %v after %s", err, time.Since(begin))
+	}
+}
+
+func TestCanceledResolutionIsNotCached(t *testing.T) {
+	startDNS(t, [4]byte{127, 0, 0, 1}, false)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{}`)
+	}))
+	defer s.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(s.URL, "http://"))
+	target := "http://cancel-fixture.invalid:" + port + "/openapi.json"
+	c, err := New(options(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.Metadata(canceled, target); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled resolution reported as %v", err)
+	}
+	if _, err := c.Metadata(context.Background(), target); err != nil {
+		t.Fatalf("canceled resolution was cached: %v", err)
+	}
+}
+
+func TestEmbeddedIPv4Forms(t *testing.T) {
+	for _, ip := range []string{
+		// Local-use NAT64 64:ff9b:1::/48 may be subdivided (RFC 8215), so the
+		// embedded IPv4 is ambiguous: every layout is rejected, including
+		// ones that decode to public or RFC 1918 addresses under /48.
+		"64:ff9b:1:808:a9fe:a9:fe00:0", "64:ff9b:1:808:8:a9:fea9:fe00", "64:ff9b:1:808:8:800:a9fe:a9fe",
+		"64:ff9b:1::", "64:ff9b:1:8:8:800::", "64:ff9b:1:808:8:800:a9:fea9",
+		"64:ff9b:1:808:8:800::", "64:ff9b:1:a00:0:100::", "64:ff9b:1:ae0:1:100::",
+		"::ffff:0:a9fe:a9fe",                   // SIIT IPv4-translated
+		"2001:0:4136:e378:8000:63bf:5601:5601", // Teredo client 169.254.169.254
+		"2001:0:a9fe:a9fe:8000:63bf:f7f7:f7f7", // Teredo server 169.254.169.254
+		"2a00:1450::5efe:a9fe:a9fe",            // ISATAP
+		"2a00:1450::200:5efe:a9fe:a9fe",        // ISATAP, universal bit
+	} {
+		if SafeAddress(ip) {
+			t.Errorf("embedded unsafe IPv4 allowed: %s", ip)
+		}
+	}
+	for _, ip := range []string{
+		"::ffff:0:808:808", "2001:0:4136:e378:8000:63bf:f7f7:f7f7", "2a00:1450::5efe:808:808",
+	} {
+		if !SafeAddress(ip) {
+			t.Errorf("embedded public IPv4 blocked: %s", ip)
+		}
+	}
+}
+
+func TestMidLookupCancellationIsNotCached(t *testing.T) {
+	queries := startDNS(t, [4]byte{127, 0, 0, 1}, true)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{}`)
+	}))
+	defer s.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(s.URL, "http://"))
+	target := "http://mid-cancel.invalid:" + port + "/openapi.json"
+	c, err := New(options(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for queries.Load() == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+	}()
+	if _, err := c.Metadata(ctx, target); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-lookup cancellation reported as %v", err)
+	}
+	startDNS(t, [4]byte{127, 0, 0, 1}, false)
+	if _, err := c.Metadata(context.Background(), target); err != nil {
+		t.Fatalf("mid-lookup cancellation was cached: %v", err)
+	}
+}
+
+func TestDNSFallsBackAndPinsSuccessfulAddress(t *testing.T) {
+	startDNS(t, [4]byte{127, 0, 0, 2}, false, [4]byte{127, 0, 0, 1})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	target := "http://fallback.test:" + port
+	c, err := New(options(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := 0; i < 2; i++ {
+		if _, err := c.Metadata(context.Background(), target); err != nil {
+			t.Fatal(err)
+		}
+		c.transport.CloseIdleConnections()
 	}
 }

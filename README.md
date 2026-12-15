@@ -26,9 +26,17 @@ It **never**:
 
 - Calls tools, reads resources, runs prompts or answers server requests (sampling, elicitation).
 - Follows redirects, crawls linked servers, uses environment proxies or sends exploit payloads.
-- Connects to link-local, multicast or unspecified addresses (for example
-  `169.254.169.254`). Loopback and private ranges are allowed so that internal
-  servers can be scanned, so make sure authorized hostnames resolve where you expect.
+- Connects to link-local, multicast, unspecified, reserved (`0.0.0.0/8`,
+  `240.0.0.0/4`, `198.18.0.0/15`) or known cloud metadata addresses
+  (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, `fd20:ce::254`).
+  IPv4 addresses embedded in IPv6 (IPv4-mapped and -compatible, SIIT, NAT64
+  `64:ff9b::/96`, 6to4, Teredo, ISATAP) are checked with the same policy. The
+  local-use NAT64 prefix `64:ff9b:1::/48` is blocked outright because its
+  embedded IPv4 cannot be decoded unambiguously; scan such targets by IPv4. The target is resolved once, within
+  `--timeout`, before any request is counted: a blocked target fails on the
+  first attempt with an "address policy" error and spends no request budget. Loopback and private
+  ranges (RFC 1918, ULA) are allowed so that internal servers can be scanned, so
+  make sure authorized hostnames resolve where you expect.
 - Sends credentials over plain HTTP, or accepts credentials on the command line.
 - Launches local processes or sends telemetry.
 

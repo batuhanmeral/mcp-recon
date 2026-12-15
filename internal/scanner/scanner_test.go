@@ -449,3 +449,14 @@ func TestModernNegotiationErrorsStopDiscovery(t *testing.T) {
 		})
 	}
 }
+
+func TestAddressPolicyFailureIsVisibleAndTerminal(t *testing.T) {
+	for _, target := range []string{"http://169.254.169.254", "http://169.254.169.254/openapi.json"} {
+		c := scanConfig(target)
+		c.MaxRequests = 1
+		r := runOne(t, c)
+		if r.Status != "incomplete" || checkStatus(r, "discovery") != "error" || r.Requests != 0 || len(r.Errors) != 1 || !strings.Contains(r.Errors[0], "address policy") {
+			t.Fatalf("policy rejection lost or retried: status=%s requests=%d errors=%v", r.Status, r.Requests, r.Errors)
+		}
+	}
+}

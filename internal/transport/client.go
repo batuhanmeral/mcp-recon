@@ -113,8 +113,13 @@ type Client struct {
 	endpoint, session, version string
 	sequence                   int
 	requests                   int
+	resolve                    func(context.Context) error
 	Last                       Observation
 }
+
+// ErrAddressPolicy marks a target that resolves to a cloud metadata or
+// special-use address. It is terminal: no request is sent or counted.
+var ErrAddressPolicy = errors.New("target address blocked by address policy (cloud metadata or special-use range)")
 
 func canonical(raw string) (string, error) {
 	u, err := url.Parse(raw)
@@ -164,8 +169,10 @@ func New(o Options) (*Client, error) {
 	}
 	// Resolve once per target, then pin the connection address. Do not inherit
 	// environment proxies, which could silently widen the authorized boundary.
-	var resolve sync.Once
-	var address string
+	var resolveMu sync.Mutex
+	var resolved bool
+	var addresses []string
+	var pinned string
 	var resolveErr error
 	port := u.Port()
 	if port == "" {
@@ -175,20 +182,39 @@ func New(o Options) (*Client, error) {
 		}
 	}
 	tr := &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, MaxResponseHeaderBytes: 64 << 10, MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1, IdleConnTimeout: 5 * time.Second, DisableCompression: true}
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		h, p, e := net.SplitHostPort(addr)
-		if e != nil || !strings.EqualFold(h, u.Hostname()) || p != port {
-			return nil, errors.New("connection outside authorized origin")
+	// Resolution runs before a request is counted against the budget, so a
+	// policy denial is reported on the first attempt and never spends a slot.
+	// The answer (including a lookup failure) is cached for the client, but a
+	// caller cancellation is not: it says nothing about the target.
+	resolveTarget := func(ctx context.Context) error {
+		resolveMu.Lock()
+		defer resolveMu.Unlock()
+		if resolved {
+			return resolveErr
 		}
-		resolve.Do(func() {
-			ips, e := net.DefaultResolver.LookupIPAddr(ctx, u.Hostname())
+		if e := ctx.Err(); e != nil {
+			// Never start a lookup for a canceled caller: the resolver shares
+			// in-flight lookups, so a later caller could inherit the cancel.
+			return e
+		}
+		func() {
+			resolveErr = nil // a previous caller's cancellation is not an answer
+			lookupCtx, cancel := context.WithTimeout(ctx, o.Timeout)
+			defer cancel()
+			ips, e := net.DefaultResolver.LookupIPAddr(lookupCtx, u.Hostname())
 			if e != nil {
+				if ctx.Err() != nil {
+					resolveErr = ctx.Err()
+					return
+				}
+				resolved = true
 				resolveErr = errors.New("target DNS lookup failed")
 				return
 			}
+			resolved = true
 			for _, ip := range ips {
 				if !SafeAddress(ip.IP.String()) {
-					resolveErr = errors.New("target resolves to a prohibited special-use address")
+					resolveErr = ErrAddressPolicy
 					return
 				}
 			}
@@ -196,26 +222,115 @@ func New(o Options) (*Client, error) {
 				resolveErr = errors.New("target has no addresses")
 				return
 			}
-			address = net.JoinHostPort(ips[0].IP.String(), port)
-		})
-		if resolveErr != nil {
-			return nil, resolveErr
+			for _, ip := range ips {
+				addresses = append(addresses, net.JoinHostPort(ip.IP.String(), port))
+			}
+		}()
+		return resolveErr
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		h, p, e := net.SplitHostPort(addr)
+		if e != nil || !strings.EqualFold(h, u.Hostname()) || p != port {
+			return nil, errors.New("connection outside authorized origin")
 		}
-		return (&net.Dialer{Timeout: o.Timeout}).DialContext(ctx, "tcp", address)
+		if e := resolveTarget(ctx); e != nil {
+			return nil, e
+		}
+		resolveMu.Lock()
+		defer resolveMu.Unlock()
+		dialCtx, cancel := context.WithTimeout(ctx, o.Timeout)
+		defer cancel()
+		candidates := addresses
+		if pinned != "" {
+			candidates = []string{pinned}
+		}
+		var lastErr error
+		for _, address := range candidates {
+			conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", address)
+			if err == nil {
+				pinned = address
+				return conn, nil
+			}
+			lastErr = err
+			if dialCtx.Err() != nil {
+				break
+			}
+		}
+		return nil, lastErr
 	}
 	l := o.Limiter
 	if l == nil {
 		l = NewLimiter(o.Interval)
 	}
-	return &Client{opts: o, allowed: allowed, transport: tr, limiter: l, http: &http.Client{Transport: tr, Timeout: o.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &Client{opts: o, allowed: allowed, transport: tr, limiter: l, resolve: resolveTarget, http: &http.Client{Transport: tr, Timeout: o.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
+
+// deniedPrefixes are blocked although Go classifies them as global unicast.
+// RFC1918 and ULA stay allowed: authorized internal scans are supported.
+var deniedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),          // "this network"
+	netip.MustParsePrefix("240.0.0.0/4"),        // reserved, includes 255.255.255.255
+	netip.MustParsePrefix("198.18.0.0/15"),      // benchmarking
+	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud ECS metadata
+	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDS over IPv6
+	netip.MustParsePrefix("fd20:ce::254/128"),   // GCP metadata over IPv6
+	// Local-use NAT64 may be subdivided (RFC 8215) and the address does not
+	// reveal the prefix length, so its embedded IPv4 cannot be decoded
+	// unambiguously. Fail closed; scan such targets by their IPv4 address.
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+}
+
+var (
+	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFour      = netip.MustParsePrefix("2002::/16")
+	teredo         = netip.MustParsePrefix("2001::/32")
+	ipv4Compatible = netip.MustParsePrefix("::/96")
+	ipv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96") // SIIT, RFC 2765
+)
+
+// embeddedIPv4 returns every IPv4 address an IPv6 form may carry: NAT64
+// well-known prefix (RFC 6052), 6to4 (RFC 3056), Teredo server and client (RFC 4380), ISATAP
+// (RFC 5214), SIIT-translated and IPv4-compatible addresses.
+func embeddedIPv4(ip netip.Addr) []netip.Addr {
+	b := ip.As16()
+	v4 := func(i, j, k, l int) netip.Addr { return netip.AddrFrom4([4]byte{b[i], b[j], b[k], b[l]}) }
+	switch {
+	case nat64WellKnown.Contains(ip), ipv4Compatible.Contains(ip), ipv4Translated.Contains(ip):
+		return []netip.Addr{v4(12, 13, 14, 15)}
+	case sixToFour.Contains(ip):
+		return []netip.Addr{v4(2, 3, 4, 5)}
+	case teredo.Contains(ip):
+		client := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+		return []netip.Addr{v4(4, 5, 6, 7), client}
+	case (b[8]|0x02) == 0x02 && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe:
+		return []netip.Addr{v4(12, 13, 14, 15)}
+	}
+	return nil
+}
+
 func SafeAddress(s string) bool {
 	ip, e := netip.ParseAddr(s)
 	if e != nil {
 		return false
 	}
-	ip = ip.Unmap()
-	return ip.IsLoopback() || (ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast())
+	ip = ip.Unmap().WithZone("")
+	if ip.IsLoopback() {
+		return true
+	}
+	if !ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() {
+		return false
+	}
+	for _, p := range deniedPrefixes {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	for _, v4 := range embeddedIPv4(ip) {
+		if !v4.IsGlobalUnicast() || !SafeAddress(v4.String()) {
+			return false
+		}
+	}
+	return true
 }
 func (c *Client) Close()        { c.transport.CloseIdleConnections() }
 func (c *Client) Requests() int { return c.requests }
@@ -229,6 +344,9 @@ func (c *Client) scoped(raw string) (string, error) {
 func (c *Client) request(ctx context.Context, raw, method string, payload []byte, extra http.Header) (*http.Response, error) {
 	endpoint, e := c.scoped(raw)
 	if e != nil {
+		return nil, e
+	}
+	if e = c.resolve(ctx); e != nil {
 		return nil, e
 	}
 	if c.requests >= c.opts.MaxRequests {

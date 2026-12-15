@@ -140,7 +140,7 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 				failure(&r, "server/discover", err)
 				return
 			}
-			if authenticationError(&r, err) {
+			if authenticationError(&r, err) || errors.Is(err, transport.ErrAddressPolicy) {
 				failure(&r, "discovery", err)
 				return
 			}
@@ -149,7 +149,7 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 		observation(&r, obs)
 		if err != nil {
 			lastErr = err
-			if authenticationError(&r, err) {
+			if authenticationError(&r, err) || errors.Is(err, transport.ErrAddressPolicy) {
 				failure(&r, "discovery", err)
 				return
 			}
