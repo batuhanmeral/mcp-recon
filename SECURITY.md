@@ -21,6 +21,11 @@ a new release and credited in the advisory unless you prefer otherwise.
 
 ## Scope
 
+After MCP HTTP 401, scan mode permits at most 5 token-free GETs to well-known
+OAuth metadata paths on the same origin, including origin-root paths when the
+authorized target is path-scoped. Appended OIDC paths require the selected issuer
+or an explicit AS metadata target and allow at most 8 issuer-path segments.
+
 Examples of issues we treat as vulnerabilities:
 
 - The scanner sends a request outside the authorized target, path or origin

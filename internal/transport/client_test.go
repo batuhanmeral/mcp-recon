@@ -602,3 +602,221 @@ func TestDNSFallsBackAndPinsSuccessfulAddress(t *testing.T) {
 		c.transport.CloseIdleConnections()
 	}
 }
+
+func TestOAuthMetadataScopeAndCredentials(t *testing.T) {
+	var hits int
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if r.Method != "GET" || r.Header.Get("Authorization") != "" || r.Header.Get("Mcp-Session-Id") != "" {
+			t.Errorf("metadata leaked credentials or method: %v", r.Header)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{}`)
+	}))
+	defer s.Close()
+	o := options(s.URL + "/mcp")
+	o.Token = "fixture-token"
+	c, err := New(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.transport.TLSClientConfig = s.Client().Transport.(*http.Transport).TLSClientConfig
+	for _, path := range []string{"/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server/tenant", "/.well-known/openid-configuration/tenant", "/tenant/.well-known/openid-configuration"} {
+
+		var err error
+		if path == "/tenant/.well-known/openid-configuration" {
+			_, err = c.OAuthIssuerMetadata(context.Background(), s.URL+path, s.URL+"/tenant")
+		} else {
+			_, err = c.OAuthMetadata(context.Background(), s.URL+path)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := hits
+	for _, raw := range []string{s.URL + "/outside", s.URL + "/.well-known/oauth-authorization-serverevil", s.URL + "/.well-known/oauth-protected-resource/../outside", s.URL + "/.well-known/oauth-protected-resource/%2e%2e/outside", s.URL + "/.well-known/oauth-protected-resource?x=1", "https://localhost:1/.well-known/oauth-protected-resource"} {
+		if _, err := c.OAuthMetadata(context.Background(), raw); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	if _, err := c.request(context.Background(), s.URL+"/.well-known/oauth-protected-resource", "POST", nil, nil); err == nil {
+		t.Fatal("general allowlist widened")
+	}
+	if hits != before {
+		t.Fatal("forbidden request reached server")
+	}
+}
+
+func TestOAuthMetadataBudgetRedirectAndAddressPolicy(t *testing.T) {
+	var hits int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++; http.Redirect(w, r, "/outside", 302) }))
+	defer s.Close()
+	o := options(s.URL + "/mcp")
+	o.MaxRequests = 1
+	c, _ := New(o)
+	defer c.Close()
+	if _, err := c.OAuthMetadata(context.Background(), s.URL+"/.well-known/oauth-protected-resource"); err == nil {
+		t.Fatal("redirect accepted")
+	}
+	if _, err := c.OAuthMetadata(context.Background(), s.URL+"/.well-known/oauth-protected-resource"); err == nil {
+		t.Fatal("budget exceeded")
+	}
+	if hits != 1 {
+		t.Fatalf("hits %d", hits)
+	}
+	c2, _ := New(options("http://169.254.169.254/mcp"))
+	defer c2.Close()
+	if _, err := c2.OAuthMetadata(context.Background(), "http://169.254.169.254/.well-known/oauth-protected-resource"); !errors.Is(err, ErrAddressPolicy) {
+		t.Fatalf("policy: %v", err)
+	}
+	if c2.Requests() != 0 {
+		t.Fatal("policy rejection consumed budget")
+	}
+}
+
+func TestOAuthMetadataKeepsBudgetAndAddressPolicy(t *testing.T) {
+	var hits int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{}`)
+	}))
+	defer s.Close()
+	o := options(s.URL + "/mcp")
+	o.MaxRequests = 1
+	c, err := New(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	raw := s.URL + "/.well-known/oauth-protected-resource"
+	if _, err = c.OAuthMetadata(context.Background(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.OAuthMetadata(context.Background(), raw); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatal("budget not enforced", err)
+	}
+	if hits != 1 || c.Requests() != 1 {
+		t.Fatal("budget exceeded")
+	}
+	c.resolve = func(context.Context) error { return ErrAddressPolicy }
+	if _, err = c.OAuthMetadata(context.Background(), raw); !errors.Is(err, ErrAddressPolicy) {
+		t.Fatal("address policy bypassed", err)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodOptions} {
+		if _, err = c.request(context.Background(), raw, method, nil, nil); err == nil {
+			t.Errorf("general scope widened: %s", method)
+		}
+	}
+	if hits != 1 {
+		t.Fatal("forbidden request reached server")
+	}
+}
+
+func TestOAuthRejectsAmbiguousSegmentsAndUnicodeHosts(t *testing.T) {
+	for _, p := range []string{"/.well-known/oauth-protected-resource/..;/..;/admin/secret", "/..;/internal/api/.well-known/openid-configuration", "//evil.example/a/b/.well-known/openid-configuration", "/.well-known/oauth-protected-resource//mcp", "/.well-known/oauth-protected-resource/.private", "/.well-known/oauth-protected-resource/mcp;v=1", "/.well-known/oauth-protected-resource/mcp/"} {
+		if OAuthMetadataPath(p) {
+			t.Errorf("unsafe path accepted %q", p)
+		}
+	}
+	for _, host := range []string{"K.example", "ſ.example"} {
+		if _, err := New(options("https://" + host + "/mcp")); err == nil {
+			t.Errorf("Unicode host accepted %s", host)
+		}
+	}
+	var hits int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer s.Close()
+	c, _ := New(options(s.URL + "/mcp"))
+	defer c.Close()
+	if _, err := c.OAuthMetadata(context.Background(), s.URL+"/.well-known/oauth-protected-resource/..;/admin"); err == nil {
+		t.Fatal("ambiguous path allowed")
+	}
+	if hits != 0 {
+		t.Fatal("ambiguous path reached server")
+	}
+}
+
+func TestMetadataErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		body, typ string
+		want      error
+	}{
+		{"html", "text/html", ErrMetadataNotJSON}, {"{", "application/json", ErrInvalidMetadataJSON},
+	} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", tc.typ)
+			fmt.Fprint(w, tc.body)
+		}))
+		c, _ := New(options(s.URL))
+		_, err := c.Metadata(context.Background(), s.URL)
+		c.Close()
+		s.Close()
+		if !errors.Is(err, tc.want) {
+			t.Errorf("classification %v wanted %v", err, tc.want)
+		}
+	}
+}
+
+func TestOAuthSuffixRequiresIssuerContextAndDepthLimit(t *testing.T) {
+	var calls int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{}`)
+	}))
+	defer s.Close()
+	c, _ := New(options(s.URL + "/mcp"))
+	defer c.Close()
+	for _, p := range []string{"/tenant/.well-known/openid-configuration", "/" + strings.Repeat("tenant/", 9) + ".well-known/openid-configuration"} {
+		if _, err := c.OAuthMetadata(context.Background(), s.URL+p); err == nil {
+			t.Errorf("unbound suffix accepted %s", p)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("unbound requests reached server: %d", calls)
+	}
+	if OAuthMetadataPath("/" + strings.Repeat("tenant/", 9) + ".well-known/openid-configuration") {
+		t.Fatal("issuer depth above eight accepted")
+	}
+}
+
+func TestOAuthIssuerMetadataBinding(t *testing.T) {
+	var calls int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != "GET" || r.Header.Get("Authorization") != "" {
+			t.Error("unsafe metadata request")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{}`)
+	}))
+	defer s.Close()
+	c, _ := New(options(s.URL + "/mcp"))
+	defer c.Close()
+	for _, tc := range []struct{ endpoint, issuer string }{
+		{s.URL + "/other/.well-known/openid-configuration", s.URL + "/tenant"},
+		{s.URL + "/tenant/.well-known/openid-configuration", "https://outside.example/tenant"},
+		{s.URL + "/" + strings.Repeat("tenant/", 9) + ".well-known/openid-configuration", s.URL + "/" + strings.TrimSuffix(strings.Repeat("tenant/", 9), "/")},
+	} {
+		if _, err := c.OAuthIssuerMetadata(context.Background(), tc.endpoint, tc.issuer); err == nil {
+			t.Errorf("unbound candidate %s", tc.endpoint)
+		}
+	}
+	if calls != 0 {
+		t.Fatal("invalid issuer binding reached server")
+	}
+	issuer := s.URL + "/" + strings.TrimSuffix(strings.Repeat("tenant/", 8), "/")
+	if _, err := c.OAuthIssuerMetadata(context.Background(), issuer+"/.well-known/openid-configuration", issuer); err != nil {
+		t.Fatal(err)
+	}
+	explicit, _ := New(options(s.URL + "/tenant/.well-known/openid-configuration"))
+	defer explicit.Close()
+	if _, err := explicit.OAuthMetadata(context.Background(), s.URL+"/tenant/.well-known/openid-configuration"); err != nil {
+		t.Fatal("explicit authorized AS target rejected", err)
+	}
+	if calls != 2 {
+		t.Fatalf("positive controls sent %d requests", calls)
+	}
+}

@@ -115,6 +115,8 @@ type Client struct {
 	requests                   int
 	resolve                    func(context.Context) error
 	Last                       Observation
+	UnauthorizedEndpoint       string
+	UnauthorizedChallenge      string
 }
 
 // ErrAddressPolicy marks a target that resolves to a cloud metadata or
@@ -126,7 +128,7 @@ func canonical(raw string) (string, error) {
 	if err != nil || u == nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return "", errors.New("target must be an HTTP(S) URL without credentials, query, or fragment")
 	}
-	if strings.ContainsAny(u.Host, "\\ \t\r\n") {
+	if strings.ContainsAny(u.Host, "\\ \t\r\n") || strings.IndexFunc(u.Hostname(), func(r rune) bool { return r > 127 }) >= 0 {
 		return "", errors.New("invalid host")
 	}
 	if p := u.Port(); p != "" {
@@ -346,6 +348,12 @@ func (c *Client) request(ctx context.Context, raw, method string, payload []byte
 	if e != nil {
 		return nil, e
 	}
+	return c.requestEndpoint(ctx, endpoint, method, payload, extra, false)
+}
+
+// requestEndpoint is reached only after the regular scope or OAuth GET gate.
+func (c *Client) requestEndpoint(ctx context.Context, endpoint, method string, payload []byte, extra http.Header, publicMetadata bool) (*http.Response, error) {
+	var e error
 	if e = c.resolve(ctx); e != nil {
 		return nil, e
 	}
@@ -364,13 +372,13 @@ func (c *Client) request(ctx context.Context, raw, method string, payload []byte
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.opts.Token != "" {
+	if c.opts.Token != "" && !publicMetadata {
 		req.Header.Set("Authorization", "Bearer "+c.opts.Token)
 	}
-	if c.session != "" && endpoint == c.endpoint {
+	if !publicMetadata && c.session != "" && endpoint == c.endpoint {
 		req.Header.Set("Mcp-Session-Id", c.session)
 	}
-	if c.version != "" && endpoint == c.endpoint {
+	if !publicMetadata && c.version != "" && endpoint == c.endpoint {
 		req.Header.Set("MCP-Protocol-Version", c.version)
 	}
 	for k, v := range extra {
@@ -385,6 +393,10 @@ func (c *Client) request(ctx context.Context, raw, method string, payload []byte
 		return nil, errors.New("HTTP request failed (connection, verified TLS, or timeout)")
 	}
 	c.Last = observe(resp)
+	if resp.StatusCode == 401 && method == http.MethodPost && c.UnauthorizedEndpoint == "" {
+		c.UnauthorizedEndpoint = endpoint
+		c.UnauthorizedChallenge = strings.Join(resp.Header.Values("WWW-Authenticate"), ", ")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		he := &HTTPError{Status: resp.StatusCode}
@@ -440,22 +452,30 @@ func readBounded(r io.Reader, max int64) ([]byte, error) {
 	}
 	return b, nil
 }
+
+// Metadata errors distinguish missing representations from malformed documents.
+var ErrMetadataNotJSON = errors.New("metadata response is not JSON")
+var ErrInvalidMetadataJSON = errors.New("invalid JSON metadata")
+
 func (c *Client) Metadata(ctx context.Context, endpoint string) (Observation, error) {
 	resp, e := c.request(ctx, endpoint, http.MethodGet, nil, nil)
+	return c.readMetadata(resp, e)
+}
+func (c *Client) readMetadata(resp *http.Response, e error) (Observation, error) {
 	if e != nil {
 		return c.Last, e
 	}
 	defer resp.Body.Close()
 	typ, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if typ != "application/json" && !strings.HasSuffix(typ, "+json") {
-		return c.Last, errors.New("metadata response is not JSON")
+		return c.Last, ErrMetadataNotJSON
 	}
 	b, e := readBounded(resp.Body, c.opts.MaxBodyBytes)
 	if e != nil {
 		return c.Last, e
 	}
 	if !json.Valid(b) {
-		return c.Last, errors.New("invalid JSON metadata")
+		return c.Last, ErrInvalidMetadataJSON
 	}
 	o := c.Last
 	o.Body = b
@@ -768,4 +788,103 @@ func splitSSELines(data []byte, atEOF bool) (int, []byte, error) {
 		return len(data), data, nil
 	}
 	return 0, nil, nil
+}
+
+// OAuthMetadataPath restricts public discovery to the registered well-known
+// paths (RFC 9728/8414 and OIDC Discovery), including issuer-path variants.
+// Reject dot segments and escaped separators rather than interpreting them.
+func OAuthMetadataPath(p string) bool {
+	if !strings.HasPrefix(p, "/") {
+		return false
+	}
+	for _, segment := range strings.Split(p[1:], "/") {
+		if segment == "" || (strings.HasPrefix(segment, ".") && segment != ".well-known") {
+			return false
+		}
+		for _, ch := range segment {
+			if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || strings.ContainsRune("._~-", ch)) {
+				return false
+			}
+		}
+	}
+
+	if oauthWellKnownRoot(p) {
+		return true
+	}
+	suffix := "/.well-known/openid-configuration"
+	if !strings.HasSuffix(p, suffix) {
+		return false
+	}
+	issuerPath := strings.TrimSuffix(p, suffix)
+	return len(strings.Split(strings.TrimPrefix(issuerPath, "/"), "/")) <= 8
+}
+
+func oauthWellKnownRoot(p string) bool {
+	for _, prefix := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// OAuthMetadata performs only a token-free GET within the authorized origin.
+// It never adds these URLs to the general RPC/metadata allowlist.
+func (c *Client) OAuthMetadata(ctx context.Context, raw string) (Observation, error) {
+	return c.oauthMetadata(ctx, raw, "")
+}
+
+// OAuthIssuerMetadata permits only the discovery paths derived from this issuer.
+// Appended OIDC paths require this context or an explicitly authorized target.
+func (c *Client) OAuthIssuerMetadata(ctx context.Context, raw, issuer string) (Observation, error) {
+	if issuer == "" {
+		return Observation{}, errors.New("OAuth issuer context required")
+	}
+	return c.oauthMetadata(ctx, raw, issuer)
+}
+func (c *Client) oauthMetadata(ctx context.Context, raw, issuer string) (Observation, error) {
+	endpoint, err := canonical(raw)
+	if err != nil {
+		return Observation{}, err
+	}
+	u, _ := url.Parse(endpoint)
+	target, _ := url.Parse(c.opts.Target)
+	port := func(v *url.URL) string {
+		if v.Port() != "" {
+			return v.Port()
+		}
+		if v.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	if u.Scheme != target.Scheme || strings.ToLower(u.Hostname()) != strings.ToLower(target.Hostname()) || port(u) != port(target) {
+		return Observation{}, errors.New("outside authorized origin; scan it as a separate authorized target")
+	}
+	if !OAuthMetadataPath(u.EscapedPath()) {
+		return Observation{}, errors.New("request outside authorized OAuth metadata paths")
+	}
+
+	if issuer != "" {
+		value, e := canonical(issuer)
+		if e != nil {
+			return Observation{}, e
+		}
+		v, _ := url.Parse(value)
+		if v.Scheme != target.Scheme || strings.ToLower(v.Hostname()) != strings.ToLower(target.Hostname()) || port(v) != port(target) {
+			return Observation{}, errors.New("OAuth issuer outside authorized origin")
+		}
+		path := strings.TrimSuffix(v.EscapedPath(), "/")
+		candidate := u.EscapedPath()
+		if candidate != "/.well-known/oauth-authorization-server"+path && candidate != "/.well-known/openid-configuration"+path && candidate != path+"/.well-known/openid-configuration" {
+			return Observation{}, errors.New("metadata path does not match selected OAuth issuer")
+		}
+	} else if !oauthWellKnownRoot(u.EscapedPath()) {
+		explicit, _ := canonical(c.opts.Target)
+		if endpoint != explicit {
+			return Observation{}, errors.New("appended OIDC metadata requires selected issuer context")
+		}
+	}
+	resp, err := c.requestEndpoint(ctx, endpoint, http.MethodGet, nil, nil, true)
+	return c.readMetadata(resp, err)
 }

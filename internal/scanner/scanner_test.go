@@ -232,8 +232,16 @@ func TestUnknownAndAuthenticationAreNotConfirmation(t *testing.T) {
 	for _, status := range []int{200, 401, 403} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			calls := 0
+			oauthCalls := 0
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls++
+				if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-protected-resource") {
+					oauthCalls++
+					if r.Method != "GET" || r.URL.Path != "/.well-known/oauth-protected-resource/unknown" {
+						t.Errorf("unexpected OAuth request %s %s", r.Method, r.URL.Path)
+					}
+				} else {
+					calls++
+				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(status)
 				w.Write([]byte(`{"message":"ordinary web service"}`))
@@ -245,6 +253,13 @@ func TestUnknownAndAuthenticationAreNotConfirmation(t *testing.T) {
 			}
 			if status != 200 && (!r.AuthRequired || calls != 1) {
 				t.Fatalf("authentication retried %+v %d", r, calls)
+			}
+			expectedOAuth := 0
+			if status == 401 {
+				expectedOAuth = 1
+			}
+			if oauthCalls != expectedOAuth {
+				t.Fatalf("OAuth calls %d wanted %d", oauthCalls, expectedOAuth)
 			}
 		})
 	}
@@ -765,5 +780,547 @@ func TestDiscoveryRetainsEarlierEndpointNegotiationError(t *testing.T) {
 	want := "discovery: / server/discover: invalid MCP discovery result; / GET: HTTP status 400; /other.json GET: HTTP status 404"
 	if got := strings.Join(result.Errors, " "); got != want {
 		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func oauthHas(r model.Result, id string) bool {
+	for _, f := range r.Findings {
+		if f.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func TestOAuthDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, challenge, prm, as, pkce  string
+		root                            bool
+		budget                          int
+		wantRule, wantCheck, wantStatus string
+	}{
+		{name: "S256", challenge: "hint", pkce: `["S256"]`, wantCheck: "oauth/pkce", wantStatus: "passed"},
+		{name: "absent PKCE", challenge: "hint", wantRule: "OAUTH-PKCE-S256-MISSING", wantCheck: "oauth/pkce", wantStatus: "passed"},
+		{name: "plain only", challenge: "hint", pkce: `["plain"]`, wantRule: "OAUTH-PKCE-S256-MISSING"},
+		{name: "path PRM", pkce: `["S256"]`},
+		{name: "root PRM", root: true, pkce: `["S256"]`},
+		{name: "missing PRM", prm: "missing", wantRule: "OAUTH-PRM-MISSING", wantCheck: "oauth/prm", wantStatus: "passed"},
+		{name: "resource mismatch", challenge: "hint", prm: "mismatch", wantRule: "OAUTH-PRM-INVALID", wantCheck: "oauth/prm", wantStatus: "error"},
+		{name: "missing servers", challenge: "hint", prm: "no-servers", wantRule: "OAUTH-PRM-INVALID"},
+		{name: "cross origin PRM", challenge: "outside", wantCheck: "oauth/prm", wantStatus: "skipped"},
+		{name: "cross origin AS", challenge: "hint", as: "outside", wantCheck: "oauth/as-metadata", wantStatus: "skipped"},
+		{name: "redirect", challenge: "hint", prm: "redirect", wantCheck: "oauth/prm", wantStatus: "error"},
+		{name: "non JSON", challenge: "hint", prm: "text", wantRule: "OAUTH-PRM-MISSING", wantCheck: "oauth/prm", wantStatus: "passed"},
+		{name: "invalid JSON", challenge: "hint", prm: "invalid", wantRule: "OAUTH-PRM-INVALID", wantCheck: "oauth/prm", wantStatus: "error"},
+		{name: "oversized", challenge: "hint", prm: "oversized", wantCheck: "oauth/prm", wantStatus: "error"},
+		{name: "budget", challenge: "hint", budget: 1, wantCheck: "oauth/prm", wantStatus: "error"},
+		{name: "issuer mismatch", challenge: "hint", as: "mismatch", pkce: `["S256"]`, wantRule: "OAUTH-AS-METADATA-INVALID", wantCheck: "oauth/as-metadata", wantStatus: "error"},
+		{name: "insecure endpoint", challenge: "hint", as: "insecure", pkce: `["S256"]`, wantRule: "OAUTH-AS-METADATA-INVALID"},
+		{name: "maximum five metadata requests", root: true, challenge: "", as: "oidc-append", pkce: `["S256"]`},
+		{name: "invalid first AS", challenge: "hint", as: "invalid-first", pkce: `["S256"]`, wantCheck: "oauth/as-metadata/1", wantStatus: "error"},
+		{name: "OIDC insertion", challenge: "hint", as: "oidc-insert", pkce: `["S256"]`},
+		{name: "OIDC append", challenge: "hint", as: "oidc-append", pkce: `["S256"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			var origin string
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				paths = append(paths, q.Method+" "+q.URL.Path)
+				if q.URL.Path == "/mcp" {
+					if tc.challenge == "hint" {
+						w.Header().Set("WWW-Authenticate", `Bearer realm="test", resource_metadata="`+origin+`/.well-known/oauth-protected-resource/hint"`)
+					}
+					if tc.challenge == "outside" {
+						w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="http://127.0.0.1:1/.well-known/oauth-protected-resource"`)
+					}
+					w.WriteHeader(401)
+					return
+				}
+				if q.Method != "GET" || q.Header.Get("Authorization") != "" {
+					t.Errorf("unsafe metadata request")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasPrefix(q.URL.Path, "/.well-known/oauth-protected-resource") {
+					if tc.prm == "missing" || (tc.root && q.URL.Path != "/.well-known/oauth-protected-resource") {
+						w.WriteHeader(404)
+						return
+					}
+					switch tc.prm {
+					case "redirect":
+						http.Redirect(w, q, "/outside", 302)
+						return
+					case "text":
+						w.Header().Set("Content-Type", "text/plain")
+						fmt.Fprint(w, "text")
+						return
+					case "invalid":
+						fmt.Fprint(w, `{`)
+						return
+					case "oversized":
+						fmt.Fprint(w, strings.Repeat(" ", 5000))
+						return
+					}
+					resource := origin + "/mcp"
+					if tc.root {
+						resource = origin
+					}
+					if tc.prm == "mismatch" {
+						resource = origin + "/other"
+					}
+					servers := []string{origin + "/tenant"}
+					if tc.as == "outside" {
+						servers = []string{"http://127.0.0.1:1/tenant", origin}
+					}
+					if tc.prm == "no-servers" {
+						servers = nil
+					}
+					json.NewEncoder(w).Encode(map[string]any{"resource": resource, "authorization_servers": servers})
+					return
+				}
+				if q.URL.Path == "/.well-known/oauth-authorization-server/tenant" && tc.as == "invalid-first" {
+					fmt.Fprint(w, `{`)
+					return
+				}
+				if q.URL.Path == "/.well-known/oauth-authorization-server/tenant" && strings.HasPrefix(tc.as, "oidc") {
+					w.WriteHeader(404)
+					return
+				}
+				if q.URL.Path == "/.well-known/openid-configuration/tenant" && tc.as == "oidc-append" {
+					w.WriteHeader(404)
+					return
+				}
+				if q.URL.Path != "/.well-known/oauth-authorization-server/tenant" && q.URL.Path != "/.well-known/openid-configuration/tenant" && q.URL.Path != "/tenant/.well-known/openid-configuration" {
+					t.Errorf("outside path %s", q.URL.Path)
+					w.WriteHeader(404)
+					return
+				}
+				issuer := origin + "/tenant"
+				if tc.as == "mismatch" {
+					issuer = origin + "/wrong"
+				}
+				endpoint := origin + "/token"
+				if tc.as == "insecure" {
+					endpoint = "http://example.com/token"
+				}
+				data := map[string]any{"issuer": issuer, "authorization_endpoint": endpoint, "token_endpoint": endpoint}
+				if tc.pkce != "" {
+					var p any
+					json.Unmarshal([]byte(tc.pkce), &p)
+					data["code_challenge_methods_supported"] = p
+				}
+				json.NewEncoder(w).Encode(data)
+			}))
+			defer s.Close()
+			origin = s.URL
+			cfg := scanConfig(origin + "/mcp")
+			cfg.MaxBodyBytes = 4096
+			if tc.budget > 0 {
+				cfg.MaxRequests = tc.budget
+			}
+			r := runOne(t, cfg)
+			if tc.as == "invalid-first" && oauthHas(r, "OAUTH-AS-METADATA-INVALID") {
+				t.Error("recovered fallback reported invalid metadata")
+			}
+			if tc.wantRule != "" && !oauthHas(r, tc.wantRule) {
+				t.Errorf("missing %s: %+v", tc.wantRule, r)
+			}
+			if tc.wantCheck != "" && checkStatus(r, tc.wantCheck) != tc.wantStatus {
+				t.Errorf("check %s wanted %s: %+v", tc.wantCheck, tc.wantStatus, r.Checks)
+			}
+			if len(paths) > 6 {
+				t.Errorf("too many requests %v", paths)
+			}
+			if tc.challenge == "outside" && len(paths) != 1 {
+				t.Errorf("outside PRM requested %v", paths)
+			}
+			if tc.as == "outside" && len(paths) != 2 {
+				t.Errorf("outside AS requested %v", paths)
+			}
+			expectedASRequests := 5
+			if tc.root {
+				expectedASRequests++
+			}
+			if tc.as == "oidc-append" && (len(paths) != expectedASRequests || paths[len(paths)-1] != "GET /tenant/.well-known/openid-configuration") {
+				t.Errorf("order %v", paths)
+			}
+			if tc.root && (len(paths) < 3 || paths[1] != "GET /.well-known/oauth-protected-resource/mcp" || paths[2] != "GET /.well-known/oauth-protected-resource") {
+				t.Errorf("PRM order %v", paths)
+			}
+			if tc.challenge == "outside" || tc.as == "outside" {
+				for _, f := range r.Findings {
+					if strings.HasPrefix(f.ID, "OAUTH-") {
+						t.Errorf("outside scope finding %s", f.ID)
+					}
+				}
+			}
+			if tc.name == "S256" || tc.name == "path PRM" || tc.name == "root PRM" || strings.HasPrefix(tc.as, "oidc") {
+				if checkStatus(r, "oauth/pkce") != "passed" {
+					t.Errorf("PKCE not checked: %+v", r.Checks)
+				}
+			}
+		})
+	}
+}
+
+func TestOAuthExplicitMetadataAndDiscover(t *testing.T) {
+	var origin string
+	var methods []string
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		methods = append(methods, q.Method)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q}`, origin+"/tenant", origin+"/authorize", origin+"/token")
+	}))
+	defer s.Close()
+	origin = s.URL
+	for _, path := range []string{"/.well-known/oauth-authorization-server/tenant", "/.well-known/openid-configuration/tenant", "/tenant/.well-known/openid-configuration"} {
+		methods = nil
+		r := runOne(t, scanConfig(origin+path))
+		if !r.Confirmed || r.Status != "complete" || !oauthHas(r, "OAUTH-PKCE-S256-MISSING") || len(methods) != 1 || methods[0] != "GET" {
+			t.Fatalf("explicit metadata: %+v methods %v", r, methods)
+		}
+	}
+	var calls int
+	protected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) { calls++; w.WriteHeader(401) }))
+	defer protected.Close()
+	cfg := scanConfig(protected.URL + "/mcp")
+	cfg.Mode = "discover"
+	r := runOne(t, cfg)
+	if calls != 1 || checkStatus(r, "oauth/prm") != "" {
+		t.Fatal("discover fetched OAuth")
+	}
+}
+
+func TestOAuthChallengeGrammar(t *testing.T) {
+	for _, tc := range []struct {
+		header, want string
+		present      bool
+	}{
+		{`Bearer realm="contains, resource_metadata=bad"`, "", false},
+		{`Basic realm="login", Bearer realm="mcp", resource_metadata="https://example.com/.well-known/oauth-protected-resource"`, "https://example.com/.well-known/oauth-protected-resource", true},
+		{`Bearer realm = "mcp", resource_metadata = "https://example.com/.well-known/oauth-protected-resource"`, "https://example.com/.well-known/oauth-protected-resource", true},
+		{`Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource", scope="read"`, "https://example.com/.well-known/oauth-protected-resource", true},
+	} {
+		got, present := resourceMetadataChallenge(tc.header)
+		if got != tc.want || present != tc.present {
+			t.Errorf("%s -> %q %v", tc.header, got, present)
+		}
+	}
+}
+
+func TestOAuthTrailingResourcePath(t *testing.T) {
+	var origin string
+	var got string
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path == "/mcp/" {
+			w.WriteHeader(401)
+			return
+		}
+		got = q.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"resource":%q,"authorization_servers":["http://127.0.0.1:1"]}`, origin+"/mcp/")
+	}))
+	defer s.Close()
+	origin = s.URL
+	r := runOne(t, scanConfig(origin+"/mcp/"))
+	if got != "" || checkStatus(r, "oauth/prm") != "error" {
+		t.Fatalf("path %s checks %+v", got, r.Checks)
+	}
+}
+
+func TestOAuthExplicitInvalidJSON(t *testing.T) {
+	for _, body := range []string{`[]`, `null`, `{`} {
+		t.Run(body, func(t *testing.T) {
+			var calls int
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				calls++
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, body)
+			}))
+			defer s.Close()
+			r := runOne(t, scanConfig(s.URL+"/.well-known/oauth-authorization-server"))
+			if !oauthHas(r, "OAUTH-AS-METADATA-INVALID") || checkStatus(r, "oauth/as-metadata") != "error" || calls != 1 {
+				t.Fatalf("invalid explicit AS: %+v calls=%d", r, calls)
+			}
+		})
+	}
+}
+
+func TestOAuthCandidatesPreserveEscapedPaths(t *testing.T) {
+	for _, suffix := range []string{"/tenant%2Fhidden", "//evil.example/a%2Fb", "/..;/internal/api"} {
+		var origin string
+		var requested []string
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+			requested = append(requested, q.URL.EscapedPath())
+			w.Header().Set("Content-Type", "application/json")
+			if q.URL.Path == "/mcp" {
+				w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+origin+`/.well-known/oauth-protected-resource"`)
+				w.WriteHeader(401)
+				return
+			}
+			if q.URL.Path == "/.well-known/oauth-protected-resource" || strings.HasPrefix(q.URL.Path, "/.well-known/oauth-protected-resource/") {
+				fmt.Fprintf(w, `{"resource":%q,"authorization_servers":[%q]}`, origin+"/mcp", origin+suffix)
+				return
+			}
+			t.Errorf("unsafe candidate reached server %s", q.URL.EscapedPath())
+			w.WriteHeader(404)
+		}))
+		origin = s.URL
+		runOne(t, scanConfig(origin+"/mcp"))
+		s.Close()
+		if len(requested) != 2 {
+			t.Errorf("unexpected requests %v", requested)
+		}
+	}
+}
+
+func TestOAuthReportUsesChecksWithoutNewStatusesOrMetadataFlags(t *testing.T) {
+	var origin string
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q}`, origin, origin+"/authorize", origin+"/token")
+	}))
+	defer s.Close()
+	origin = s.URL
+	r := runOne(t, scanConfig(origin+"/.well-known/oauth-authorization-server"))
+	if !oauthHas(r, "OAUTH-PKCE-S256-MISSING") {
+		t.Fatal("missing finding")
+	}
+	for k := range r.Metadata {
+		if strings.HasPrefix(k, "OAUTH-") {
+			t.Errorf("rule trigger leaked in metadata %s", k)
+		}
+	}
+	for _, c := range r.Checks {
+		if c.Status != "passed" && c.Status != "error" && c.Status != "skipped" {
+			t.Errorf("new status %s", c.Status)
+		}
+	}
+}
+
+func TestOAuthFallbackOnlyReportsFinalInvalidDocuments(t *testing.T) {
+	for _, tc := range []struct {
+		name, first      string
+		as, validSecond  bool
+		invalid, missing bool
+	}{
+		{name: "PRM HTML then valid", first: "html", validSecond: true},
+		{name: "PRM bad JSON then valid", first: "bad-json", validSecond: true},
+		{name: "PRM HTML then absent", first: "html", missing: true},
+		{name: "PRM bad JSON then absent", first: "bad-json", invalid: true},
+		{name: "AS HTML then valid", first: "html", as: true, validSecond: true},
+		{name: "AS bad JSON then valid", first: "bad-json", as: true, validSecond: true},
+		{name: "AS HTML then absent", first: "html", as: true},
+		{name: "AS bad JSON then absent", first: "bad-json", as: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var origin string
+			var paths []string
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				paths = append(paths, q.URL.Path)
+				if q.URL.Path == "/mcp" {
+					w.WriteHeader(401)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				first := q.URL.Path == "/.well-known/oauth-protected-resource/mcp"
+				if tc.as {
+					first = q.URL.Path == "/.well-known/oauth-authorization-server"
+				}
+				if first {
+					if tc.first == "html" {
+						w.Header().Set("Content-Type", "text/html")
+						fmt.Fprint(w, "<html>SPA</html>")
+					} else {
+						fmt.Fprint(w, `{`)
+					}
+					return
+				}
+				isPRM := strings.HasPrefix(q.URL.Path, "/.well-known/oauth-protected-resource")
+				if isPRM && (tc.as || tc.validSecond) {
+					resource := origin
+					if tc.as {
+						resource += "/mcp"
+					}
+					fmt.Fprintf(w, `{"resource":%q,"authorization_servers":[%q]}`, resource, origin)
+					return
+				}
+				if tc.validSecond {
+					fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,"code_challenge_methods_supported":["S256"]}`, origin, origin+"/authorize", origin+"/token")
+					return
+				}
+				w.WriteHeader(404)
+			}))
+			defer s.Close()
+			origin = s.URL
+			r := runOne(t, scanConfig(origin+"/mcp"))
+			has := func(id string) bool {
+				for _, f := range r.Findings {
+					if f.ID == id {
+						return true
+					}
+				}
+				return false
+			}
+			id := "OAUTH-PRM-INVALID"
+			if tc.as {
+				id = "OAUTH-AS-METADATA-INVALID"
+			}
+			if has(id) != tc.invalid || has("OAUTH-PRM-MISSING") != tc.missing {
+				t.Errorf("findings %+v paths %v", r.Findings, paths)
+			}
+			if tc.validSecond && checkStatus(r, "oauth/pkce") != "passed" {
+				t.Errorf("fallback not used %+v", r.Checks)
+			}
+		})
+	}
+}
+
+func TestOAuthRootResourceChallengeAndSchemes(t *testing.T) {
+	for _, scheme := range []string{"Bearer", "DPoP", "Custom"} {
+		t.Run(scheme, func(t *testing.T) {
+			var origin string
+			var paths []string
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				paths = append(paths, q.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				if q.Method == "POST" {
+					w.Header().Set("WWW-Authenticate", scheme+` resource_metadata="`+origin+`/.well-known/oauth-protected-resource"`)
+					w.WriteHeader(401)
+					return
+				}
+				fmt.Fprintf(w, `{"resource":%q,"authorization_servers":["https://outside.example"]}`, origin)
+			}))
+			defer s.Close()
+			origin = s.URL
+			r := runOne(t, scanConfig(origin))
+			if checkStatus(r, "oauth/prm") != "passed" || oauthHas(r, "OAUTH-PRM-INVALID") || len(paths) != 2 {
+				t.Errorf("resource root or scheme failed %+v paths %v", r.Checks, paths)
+			}
+		})
+	}
+}
+
+func TestOAuthQueryChallengeIsSkipped(t *testing.T) {
+	var origin string
+	var calls int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		calls++
+		w.Header().Set("WWW-Authenticate", `DPoP resource_metadata="`+origin+`/.well-known/oauth-protected-resource?resource=mcp"`)
+		w.WriteHeader(401)
+	}))
+	defer s.Close()
+	origin = s.URL
+	r := runOne(t, scanConfig(origin+"/mcp"))
+	if calls != 1 || checkStatus(r, "oauth/prm") != "skipped" || oauthHas(r, "OAUTH-PRM-INVALID") || oauthHas(r, "OAUTH-PRM-MISSING") {
+		t.Errorf("query scope %+v calls %d", r, calls)
+	}
+}
+
+func TestOAuthTLSExceptionRequiresLoopbackTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, issuer, endpoint string
+		valid                          bool
+	}{
+		{"remote local endpoint", "https://as.example", "https://as.example", "http://localhost/token", false},
+		{"HTTP remote issuer", "http://as.example", "http://as.example", "https://as.example/token", false},
+		{"local fixture", "http://127.0.0.1:1234", "http://127.0.0.1:1234", "http://localhost/token", true},
+		{"local remote HTTP endpoint", "http://127.0.0.1:1234", "http://127.0.0.1:1234", "http://as.example/token", false},
+		{"HTTPS remote", "https://as.example", "https://as.example", "https://as.example/token", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newResult(tc.target)
+			valid := validateAS(map[string]any{"issuer": tc.issuer, "authorization_endpoint": tc.endpoint, "token_endpoint": tc.endpoint, "code_challenge_methods_supported": []any{"S256"}}, tc.issuer, &r)
+			if valid != tc.valid {
+				t.Errorf("validation %v wanted %v", valid, tc.valid)
+			}
+		})
+	}
+}
+
+func TestOAuthResourceComparisonOnlyNormalizesRootAndDefaultPort(t *testing.T) {
+	for _, tc := range []struct {
+		a, b  string
+		equal bool
+	}{
+		{"https://h", "https://h/", true}, {"https://h:443/", "https://h", true}, {"http://h:80/mcp", "http://h/mcp", true},
+		{"https://H", "https://h", false}, {"https://h/mcp/", "https://h/mcp", false}, {"https://h/a%2fb", "https://h/a%2Fb", false},
+		{"https://h:8443", "https://h", false}, {"http://h", "https://h", false}, {"https://h/a/../mcp", "https://h/mcp", false},
+	} {
+		if got := oauthResourceEqual(tc.a, tc.b); got != tc.equal {
+			t.Errorf("%s vs %s: %v", tc.a, tc.b, got)
+		}
+	}
+}
+
+func TestOAuthBudgetDoesNotTurnPartialMetadataIntoInvalid(t *testing.T) {
+	var origin string
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if q.URL.Path == "/mcp" {
+			w.WriteHeader(401)
+			return
+		}
+		if strings.HasPrefix(q.URL.Path, "/.well-known/oauth-protected-resource") {
+			fmt.Fprintf(w, `{"resource":%q,"authorization_servers":[%q]}`, origin+"/mcp", origin)
+			return
+		}
+		fmt.Fprint(w, `{`)
+	}))
+	defer s.Close()
+	origin = s.URL
+	cfg := scanConfig(origin + "/mcp")
+	cfg.MaxRequests = 3
+	r := runOne(t, cfg)
+	if oauthHas(r, "OAUTH-AS-METADATA-INVALID") || checkStatus(r, "oauth/as-metadata") != "error" || r.Requests != 3 {
+		t.Errorf("partial assessment %+v", r)
+	}
+}
+
+func TestOAuthSuffixIsOnlyDerivedFromBoundedIssuer(t *testing.T) {
+	for _, mode := range []string{"challenge suffix", "deep issuer", "explicit deep target"} {
+		t.Run(mode, func(t *testing.T) {
+			var origin string
+			var paths []string
+			issuerPath := "/" + strings.TrimSuffix(strings.Repeat("tenant/", 9), "/")
+			suffix := issuerPath + "/.well-known/openid-configuration"
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				paths = append(paths, q.Method+" "+q.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				if q.URL.Path == "/mcp" {
+					if mode == "challenge suffix" {
+						w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+origin+`/unrelated/.well-known/openid-configuration"`)
+					}
+					w.WriteHeader(401)
+					return
+				}
+				if strings.HasPrefix(q.URL.Path, "/.well-known/oauth-protected-resource") {
+					fmt.Fprintf(w, `{"resource":%q,"authorization_servers":[%q]}`, origin+"/mcp", origin+issuerPath)
+					return
+				}
+				w.WriteHeader(404)
+			}))
+			defer s.Close()
+			origin = s.URL
+			target := origin + "/mcp"
+			if mode == "explicit deep target" {
+				target = origin + suffix
+			}
+			r := runOne(t, scanConfig(target))
+			expected := 1
+			if mode == "deep issuer" {
+				expected = 4
+			}
+			if mode == "explicit deep target" {
+				expected = 0
+			}
+			if len(paths) != expected || r.Requests != expected {
+				t.Errorf("unexpected network paths %v (requests %d)", paths, r.Requests)
+			}
+			for _, p := range paths {
+				if strings.Contains(p, "/.well-known/openid-configuration") && !strings.HasPrefix(p, "GET /.well-known/") {
+					t.Errorf("unbound suffix reached server: %s", p)
+				}
+			}
+		})
 	}
 }

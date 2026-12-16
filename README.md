@@ -19,6 +19,10 @@ It **does**:
   stateless `server/discover` first and the legacy `initialize` handshake when needed.
 - List tools, resources, resource templates and prompts (with pagination and hard limits).
 - Fetch A2A agent cards and OpenAPI/Swagger descriptors with a single `GET`.
+- After MCP HTTP 401, scan mode permits at most 5 token-free GETs to well-known
+  OAuth metadata paths on the same origin, including origin-root paths when the
+  authorized target is path-scoped. Appended OIDC paths require the selected issuer
+  or an explicit AS metadata target and allow at most 8 issuer-path segments.
 - Send one CORS preflight (`OPTIONS`) with an untrusted `Origin`.
 - Analyze the collected metadata offline and report findings with a heuristic risk score.
 
@@ -194,6 +198,10 @@ severe finding.
 | `A2A-SECURITY-UNDECLARED` | low | A2A card has no declared security requirement |
 | `A2A-SKILLS` | info | A2A skill metadata available |
 | `AUTH-MISSING-CHALLENGE` | low | Authentication challenge absent on observed 401 |
+| `OAUTH-PRM-MISSING` | low | Protected resource metadata not found after HTTP 401 |
+| `OAUTH-PRM-INVALID` | low | Invalid protected resource metadata or resource mismatch |
+| `OAUTH-AS-METADATA-INVALID` | low | Invalid issuer or insecure authorization/token endpoint metadata |
+| `OAUTH-PKCE-S256-MISSING` | medium | Authorization server metadata does not advertise PKCE S256 |
 | `CORS-WILDCARD` | low | Wildcard CORS origin |
 | `CORS-WILDCARD-CREDENTIALS` | low | Incompatible credentialed wildcard CORS |
 | `INVENTORY-DUPLICATE-NAME` | low | Duplicate inventory name |

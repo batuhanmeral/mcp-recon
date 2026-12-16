@@ -239,3 +239,22 @@ func TestEmptySubschemaIsUnboundedButValid(t *testing.T) {
 		t.Fatal("empty JSON Schema must be valid and unbounded")
 	}
 }
+
+func TestOAuthRules(t *testing.T) {
+	for _, id := range []string{"OAUTH-PRM-MISSING", "OAUTH-PRM-INVALID", "OAUTH-AS-METADATA-INVALID", "OAUTH-PKCE-S256-MISSING"} {
+		r := model.Result{Checks: []model.Check{{ID: "oauth/" + strings.ToLower(strings.TrimPrefix(id, "OAUTH-")), Status: "passed"}}}
+		Analyze(&r)
+		Analyze(&r)
+		if !has(&r, id) || len(r.Findings) != 1 {
+			t.Fatalf("rule %s: %+v", id, r.Findings)
+		}
+	}
+}
+
+func TestOAuthMetadataFlagsDoNotTriggerRules(t *testing.T) {
+	r := model.Result{Metadata: map[string]any{"OAUTH-PRM-INVALID": true}}
+	Analyze(&r)
+	if has(&r, "OAUTH-PRM-INVALID") {
+		t.Fatal("rule derived from metadata flags")
+	}
+}

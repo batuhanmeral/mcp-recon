@@ -55,6 +55,7 @@ Scan options:
 
 Safety:
   Only initialization, metadata GET, inventory listing and CORS OPTIONS.
+  After MCP HTTP 401: at most 5 same-origin OAuth metadata GETs, without tokens.
   No tools/call, resource reads, prompt execution, local process launches,
   redirects, linked-server crawling, exploit payloads or telemetry.
   MCP schema/annotation/argument trees: at most 4096 nodes and depth 32.

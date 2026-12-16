@@ -22,6 +22,10 @@ type Rule struct {
 }
 
 var catalog = []Rule{
+	{"OAUTH-PRM-MISSING", "Protected resource metadata not found", "low", "authentication"},
+	{"OAUTH-PRM-INVALID", "Invalid protected resource metadata", "low", "authentication"},
+	{"OAUTH-AS-METADATA-INVALID", "Invalid authorization server metadata", "low", "authentication"},
+	{"OAUTH-PKCE-S256-MISSING", "Metadata does not advertise PKCE S256", "medium", "authentication"},
 	{"MCP-ANONYMOUS-INVENTORY", "Anonymous MCP inventory exposure", "low", "authentication"},
 	{"TRANSPORT-PLAINTEXT", "Unencrypted HTTP transport", "medium", "transport"},
 	{"CORS-WILDCARD", "Wildcard CORS origin", "low", "transport"},
@@ -69,6 +73,19 @@ func Analyze(r *model.Result) {
 			if rule.ID == id {
 				r.Findings = append(r.Findings, model.Finding{ID: id, Title: rule.Title, Severity: rule.Severity, Category: rule.Category, Confidence: confidence, Subject: subject, Evidence: evidence, Remediation: remediation})
 				return
+			}
+		}
+	}
+	for _, item := range []struct{ id, evidence string }{
+		{"OAUTH-PRM-MISSING", "No protected resource metadata was found after an observed MCP HTTP 401."},
+		{"OAUTH-PRM-INVALID", "Protected resource metadata advertises invalid JSON, a missing or mismatched resource, or no valid authorization server."},
+		{"OAUTH-AS-METADATA-INVALID", "Authorization server metadata advertises invalid JSON, a missing or mismatched issuer, or endpoints without HTTPS (except loopback)."},
+		{"OAUTH-PKCE-S256-MISSING", "Authorization server metadata does not advertise S256 in code_challenge_methods_supported."},
+	} {
+		for _, c := range r.Checks {
+			if c.ID == "oauth/"+strings.ToLower(strings.TrimPrefix(item.id, "OAUTH-")) && c.Status == "passed" {
+				add(item.id, "high", "", item.evidence, "Publish valid OAuth discovery metadata and advertise PKCE S256 support where implemented.")
+				break
 			}
 		}
 	}

@@ -67,7 +67,12 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 		return
 	}
 	defer client.Close()
-	defer func() { r.Requests = client.Requests() }()
+	defer func() {
+		if cfg.Mode == "scan" && client.UnauthorizedEndpoint != "" {
+			inspectOAuth(ctx, client, &r)
+		}
+		r.Requests = client.Requests()
+	}()
 	candidates := []string{target}
 	seen := map[string]bool{canonicalEndpoint(target): true}
 	for _, p := range paths {
@@ -103,7 +108,9 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 		}
 		r.Endpoint = canonicalEndpoint(endpoint)
 		candidateURL, _ := url.Parse(endpoint)
-		if !strings.HasSuffix(strings.ToLower(candidateURL.Path), ".json") {
+		_, asMetadata := metadataIssuer(endpoint)
+		publicMetadata := asMetadata || transport.OAuthMetadataPath(candidateURL.EscapedPath())
+		if !publicMetadata && !strings.HasSuffix(strings.ToLower(candidateURL.Path), ".json") {
 			init, err := client.Negotiate(ctx, endpoint)
 			observation(&r, client.Last)
 			if err == nil {
@@ -160,9 +167,21 @@ func scanTarget(ctx context.Context, cfg config.Config, target, token string, li
 				return
 			}
 		}
-		obs, err := client.Metadata(ctx, endpoint)
+		var obs transport.Observation
+		var err error
+		if publicMetadata {
+			obs, err = client.OAuthMetadata(ctx, endpoint)
+		} else {
+			obs, err = client.Metadata(ctx, endpoint)
+		}
 		observation(&r, obs)
 		if err != nil {
+			if _, isAS := metadataIssuer(endpoint); isAS && cfg.Mode == "scan" {
+				if oauthInvalidJSON(err) {
+					oauthIssue(&r, "OAUTH-AS-METADATA-INVALID")
+				}
+				check(&r, "oauth/as-metadata", "error", err.Error())
+			}
 			lastErr = recordError(endpoint, "GET", err)
 			if authenticationError(&r, err) || errors.Is(err, transport.ErrAddressPolicy) {
 				failure(&r, "discovery", lastErr)

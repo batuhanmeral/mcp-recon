@@ -170,3 +170,16 @@ func TestInventoryBudgetCLI(t *testing.T) {
 		t.Fatalf("code=%d out=%s err=%s", code, out, err)
 	}
 }
+
+func TestOAuthHelpAndRules(t *testing.T) {
+	_, out, _ := run(t, "help")
+	if !strings.Contains(out, "5") || !strings.Contains(out, "OAuth") || !strings.Contains(out, "401") {
+		t.Fatal("OAuth safety scope missing")
+	}
+	_, out, _ = run(t, "rules")
+	for _, id := range []string{"OAUTH-PRM-MISSING", "OAUTH-PRM-INVALID", "OAUTH-AS-METADATA-INVALID", "OAUTH-PKCE-S256-MISSING"} {
+		if !strings.Contains(out, id) {
+			t.Errorf("missing rule %s", id)
+		}
+	}
+}
