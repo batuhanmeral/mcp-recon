@@ -443,7 +443,7 @@ func TestMCPProtocolEras(t *testing.T) {
 }
 
 func TestInventoryTreeLimits(t *testing.T) {
-	for _, field := range []string{"inputSchema", "annotations", "arguments"} {
+	for _, field := range []string{"inputSchema", "outputSchema", "annotations", "_meta", "arguments"} {
 		for _, shape := range []string{"wide", "deep"} {
 			t.Run(field+"/"+shape, func(t *testing.T) {
 				tree := "[" + strings.Repeat("[],", 20000) + "[]]"
@@ -500,6 +500,21 @@ func TestInventoryTreeLimits(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestToolFieldsUsedForDriftAreRetained(t *testing.T) {
+	r := newResult("http://127.0.0.1/mcp")
+	raw := `{"name":"a","title":"T","outputSchema":{"type":"object"},"_meta":{"k":"v"},"capability_hints":7}`
+	if err := appendItem(&r, "tools/list", json.RawMessage(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendItem(&r, "tools/list", json.RawMessage(`{"name":"b","title":null,"outputSchema":null,"_meta":null}`)); err != nil {
+		t.Fatalf("explicit null for an absent optional field: %v", err)
+	}
+	tool := r.Inventory.Tools[0]
+	if tool.Title != "T" || tool.OutputSchema["type"] != "object" || tool.Meta["k"] != "v" || tool.CapabilityHints != nil {
+		t.Fatalf("fields lost or server-supplied hints kept: %+v", tool)
 	}
 }
 

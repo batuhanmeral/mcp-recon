@@ -450,3 +450,22 @@ func TestPresentationUsesSingleInventoryCopy(t *testing.T) {
 		}
 	}
 }
+
+func TestTextPutsSevereFindingsFirstWithoutEmptyLabels(t *testing.T) {
+	in := sample()
+	in[0].Risk = model.Risk{Level: "high", Counts: map[string]int{"high": 1, "info": 1}}
+	in[0].Inventory.Tools[0].CapabilityHints = []string{"filesystem"}
+	var b bytes.Buffer
+	if err := Render(&b, "text", in); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	if strings.Index(out, "[high] Z002") > strings.Index(out, "[info] A001") || strings.Contains(out, "()") {
+		t.Fatalf("order or empty subject: %s", out)
+	}
+	for _, want := range []string{"Risk: high (1 high, 1 info)", "Tool read [filesystem]"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in %s", want, out)
+		}
+	}
+}

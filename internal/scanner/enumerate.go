@@ -166,15 +166,19 @@ func appendItem(r *model.Result, method string, raw json.RawMessage) error {
 	var limited bool
 	// Only complex fields retained by the model need expansion checks. Unknown
 	// extensions remain raw and are discarded, as before.
-	fields := []string{}
+	fields := []string{"_meta"}
 	if method == "tools/list" {
-		fields = []string{"inputSchema", "annotations"}
+		fields = append(fields, "inputSchema", "outputSchema", "annotations")
 	}
 	if method == "prompts/list" {
-		fields = []string{"arguments"}
+		fields = append(fields, "arguments")
 	}
 	seenFields := map[string]bool{}
 	for field, value := range object {
+		if strings.EqualFold(field, "capability_hints") {
+			delete(object, field) // Derived by the analyzer; a server cannot supply it.
+			continue
+		}
 		for _, retained := range fields {
 			// encoding/json matches struct fields case-insensitively too.
 			if !strings.EqualFold(field, retained) {

@@ -83,7 +83,7 @@ func TestToolTextHeuristicsAndSecretRedaction(t *testing.T) {
 		}
 		r := toolResult(tool)
 		Analyze(&r)
-		for _, id := range []string{"TOOL-INSTRUCTION-INJECTION", "METADATA-SECRET"} {
+		for _, id := range []string{"METADATA-INJECTION", "METADATA-SECRET"} {
 			if !has(&r, id) {
 				t.Errorf("missing %s in schema=%v", id, schemaText)
 			}
@@ -101,22 +101,35 @@ func TestToolTextHeuristicsAndSecretRedaction(t *testing.T) {
 	}
 }
 
-func TestCapabilityHeuristics(t *testing.T) {
-	for _, tc := range []struct{ name, id string }{{"execute_shell", "TOOL-SHELL"}, {"read_file", "TOOL-FILESYSTEM"}, {"delete_record", "TOOL-WRITE"}, {"fetch_url", "TOOL-NETWORK"}, {"dispatch_tool", "TOOL-DYNAMIC-DISPATCH"}} {
-		t.Run(tc.name, func(t *testing.T) {
-			tool := safeTool()
-			tool.Name = tc.name
-			r := toolResult(tool)
-			Analyze(&r)
-			if !has(&r, tc.id) {
-				t.Fatal("capability absent")
+func TestCapabilityHints(t *testing.T) {
+	for _, tc := range []struct{ name, description, want string }{
+		{"execute_shell", "", "shell"},
+		{"run-command", "", "shell"},
+		{"read_file", "", "filesystem"},
+		{"deleteRecord", "", "write"},
+		{"fetch_url", "", "network"},
+		{"dispatch_tool", "", "dispatch"},
+		{"helper", "Reads the given text files from disk", "filesystem"},
+		{"helper", "Runs arbitrary code on the host", "shell"},
+		// Single words in prose are not capabilities.
+		{"list_users", "Results come from the directory service on request.", ""},
+		{"evaluate_model", "Search shell companies by name", ""},
+	} {
+		tool := safeTool()
+		tool.Name, tool.Description = tc.name, tc.description
+		r := toolResult(tool)
+		Analyze(&r)
+		if got := strings.Join(r.Inventory.Tools[0].CapabilityHints, ","); got != tc.want {
+			t.Errorf("%s %q: hints %q, want %q", tc.name, tc.description, got, tc.want)
+		}
+		for _, f := range r.Findings {
+			if f.Confidence == "high" || f.Severity == "high" || f.Severity == "critical" {
+				t.Errorf("%s: heuristic must not claim a proven vulnerability: %+v", tc.name, f)
 			}
-			for _, f := range r.Findings {
-				if f.ID == tc.id && (f.Confidence == "high" || f.Severity == "high" || f.Severity == "critical") {
-					t.Fatal("heuristic must not claim proven vulnerability")
-				}
-			}
-		})
+		}
+		if has(&r, "TOOL-SHELL") != (tc.want == "shell") || has(&r, "TOOL-DYNAMIC-DISPATCH") != (tc.want == "dispatch") {
+			t.Errorf("%s: unexpected findings %+v", tc.name, r.Findings)
+		}
 	}
 }
 
@@ -178,25 +191,18 @@ func TestProtocolMetadataAndInstructions(t *testing.T) {
 	}
 }
 
-func TestRiskDeterministicDeduplicatedAndBounded(t *testing.T) {
+func TestRiskDeterministicAndDeduplicated(t *testing.T) {
 	f := []model.Finding{{ID: "a", Severity: "low"}, {ID: "b", Severity: "high"}, {ID: "c", Severity: "info"}}
-	a := Score(f)
-	b := Score([]model.Finding{f[2], f[1], f[0], f[0]})
+	a := Summarize(f)
+	b := Summarize([]model.Finding{f[2], f[1], f[0], f[0]})
 	if !reflect.DeepEqual(a, b) {
 		t.Fatalf("ordering/duplicates changed risk: %+v %+v", a, b)
 	}
-	if a.Level != "high" || a.Score < 70 || a.Score > 100 {
+	if a.Level != "high" || a.Counts["low"] != 1 || a.Counts["high"] != 1 || a.Counts["info"] != 1 {
 		t.Fatalf("bad severity policy %+v", a)
 	}
-	if z := Score(nil); z.Score != 0 || z.Level != "none" {
+	if z := Summarize(nil); z.Level != "none" {
 		t.Fatalf("empty risk %+v", z)
-	}
-	var many []model.Finding
-	for i := 0; i < 100; i++ {
-		many = append(many, model.Finding{ID: string(rune(i + 100)), Severity: "critical"})
-	}
-	if c := Score(many); c.Score != 100 || c.Level != "critical" {
-		t.Fatalf("bad cap %+v", c)
 	}
 	rules := Rules()
 	if len(rules) < 15 {

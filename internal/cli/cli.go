@@ -351,7 +351,7 @@ func localCommand(args []string, out, errOut io.Writer) int {
 		return fail(errOut, e)
 	}
 	r := model.Result{SchemaVersion: "1.0", Target: "local-client-config", Protocol: "local-mcp", Confirmed: true, Status: "complete", StartedAt: start.UTC(), DurationMS: time.Since(start).Milliseconds(), Metadata: map[string]any{"servers": inventory.Servers}, Findings: inventory.Findings, Checks: []model.Check{{ID: "local-config", Status: "passed", Detail: "Explicit file inspected passively; no processes launched or remote targets contacted."}, {ID: "runtime", Status: "skipped", Detail: "Runtime behavior was not tested."}}}
-	r.Risk = audit.Score(r.Findings)
+	r.Risk = audit.Summarize(r.Findings)
 	if len(r.Findings) > 0 {
 		r.Checks[0].Status = "finding"
 	}

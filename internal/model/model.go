@@ -27,21 +27,30 @@ func resolveVersion(linked string, read func() (*debug.BuildInfo, bool)) string 
 }
 
 type Tool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	InputSchema map[string]any `json:"inputSchema,omitempty"`
-	Annotations map[string]any `json:"annotations,omitempty"`
+	Name         string         `json:"name"`
+	Title        string         `json:"title,omitempty"`
+	Description  string         `json:"description,omitempty"`
+	InputSchema  map[string]any `json:"inputSchema,omitempty"`
+	OutputSchema map[string]any `json:"outputSchema,omitempty"`
+	Annotations  map[string]any `json:"annotations,omitempty"`
+	Meta         map[string]any `json:"_meta,omitempty"`
+	// CapabilityHints is derived by the analyzer and never read from a server.
+	CapabilityHints []string `json:"capability_hints,omitempty"`
 }
 type Resource struct {
-	Name        string `json:"name"`
-	URI         string `json:"uri,omitempty"`
-	URITemplate string `json:"uriTemplate,omitempty"`
-	Description string `json:"description,omitempty"`
+	Name        string         `json:"name"`
+	Title       string         `json:"title,omitempty"`
+	URI         string         `json:"uri,omitempty"`
+	URITemplate string         `json:"uriTemplate,omitempty"`
+	Description string         `json:"description,omitempty"`
+	Meta        map[string]any `json:"_meta,omitempty"`
 }
 type Prompt struct {
 	Name        string           `json:"name"`
+	Title       string           `json:"title,omitempty"`
 	Description string           `json:"description,omitempty"`
 	Arguments   []map[string]any `json:"arguments,omitempty"`
+	Meta        map[string]any   `json:"_meta,omitempty"`
 }
 type Inventory struct {
 	Tools      []Tool           `json:"tools"`
@@ -66,8 +75,9 @@ type Check struct {
 	Status string `json:"status"` // passed, finding, skipped, error
 	Detail string `json:"detail,omitempty"`
 }
+
+// Risk summarizes findings: Level is the most severe one, never a computed score.
 type Risk struct {
-	Score  int            `json:"score"`
 	Level  string         `json:"level"`
 	Counts map[string]int `json:"counts"`
 }
@@ -88,6 +98,7 @@ type Result struct {
 	Status          string            `json:"status"` // complete, incomplete
 	Authenticated   bool              `json:"authenticated"`
 	AuthRequired    bool              `json:"auth_required"`
+	Offline         bool              `json:"offline,omitempty"` // read from files, not from a live server
 	Instructions    string            `json:"instructions,omitempty"`
 	Capabilities    map[string]any    `json:"capabilities,omitempty"`
 	Inventory       Inventory         `json:"inventory"`

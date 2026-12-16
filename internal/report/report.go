@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/batuhanmeral/mcp-recon/internal/audit"
 	"github.com/batuhanmeral/mcp-recon/internal/model"
 )
 
@@ -75,60 +76,19 @@ func Render(w io.Writer, format string, results []model.Result, secrets ...strin
 		enc.SetIndent("", "  ")
 		return enc.Encode(sarifReport(results))
 	case "text":
+		var b strings.Builder
 		for _, result := range results {
-			if _, err := fmt.Fprintf(w, "%s [%s] protocol=%s confirmed=%t risk=%s (%d)\n", result.Target, result.Status, result.Protocol, result.Confirmed, result.Risk.Level, result.Risk.Score); err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(w, "  Inventory: %d tools, %d resources, %d templates, %d prompts, %d skills\n", len(result.Inventory.Tools), len(result.Inventory.Resources), len(result.Inventory.Templates), len(result.Inventory.Prompts), len(result.Inventory.Skills)); err != nil {
-				return err
-			}
-			var inventory strings.Builder
-			for _, item := range result.Inventory.Tools {
-				fmt.Fprintf(&inventory, "    Tool %s: %s\n", item.Name, item.Description)
-			}
-			for _, item := range result.Inventory.Resources {
-				fmt.Fprintf(&inventory, "    Resource %s (%s): %s\n", item.Name, item.URI, item.Description)
-			}
-			for _, item := range result.Inventory.Templates {
-				fmt.Fprintf(&inventory, "    Resource template %s (%s): %s\n", item.Name, item.URITemplate, item.Description)
-			}
-			for _, item := range result.Inventory.Prompts {
-				fmt.Fprintf(&inventory, "    Prompt %s: %s\n", item.Name, item.Description)
-			}
-			for _, item := range result.Inventory.Skills {
-				data, err := json.Marshal(item)
-				if err != nil {
-					return err
-				}
-				fmt.Fprintf(&inventory, "    Skill: %s\n", data)
-			}
-			for _, item := range result.Inventory.Operations {
-				fmt.Fprintf(&inventory, "    Operation: %s\n", item)
-			}
-			if _, err := io.WriteString(w, inventory.String()); err != nil {
-				return err
-			}
-			for _, finding := range result.Findings {
-				if _, err := fmt.Fprintf(w, "  [%s] %s: %s (%s)\n    %s\n    Remediation: %s\n", finding.Severity, finding.ID, finding.Title, finding.Subject, finding.Evidence, finding.Remediation); err != nil {
-					return err
-				}
-			}
-			for _, check := range result.Checks {
-				if _, err := fmt.Fprintf(w, "  Check %s: %s — %s\n", check.ID, check.Status, check.Detail); err != nil {
-					return err
-				}
-			}
-			for _, message := range result.Errors {
-				if _, err := fmt.Fprintf(w, "  Error: %s\n", message); err != nil {
-					return err
-				}
-			}
+			writeText(&b, result)
 		}
-		return nil
+		_, err := io.WriteString(w, b.String())
+		return err
 	case "html":
 		data, err := json.MarshalIndent(Envelope{SchemaVersion, results}, "", "  ")
 		if err != nil {
 			return err
+		}
+		for i := range results {
+			bySeverity(results[i].Findings)
 		}
 		return htmlReport.Execute(w, struct {
 			Results []model.Result
@@ -136,6 +96,78 @@ func Render(w io.Writer, format string, results []model.Result, secrets ...strin
 		}{results, string(data)})
 	default:
 		return fmt.Errorf("unsupported report format %q", Redact(format))
+	}
+}
+
+// bySeverity puts the most severe findings first for human readers. Machine
+// formats keep the stable ID order.
+func bySeverity(findings []model.Finding) {
+	sort.SliceStable(findings, func(i, j int) bool {
+		return audit.SeverityRank(findings[i].Severity) > audit.SeverityRank(findings[j].Severity)
+	})
+}
+
+func riskSummary(r model.Risk) string {
+	var parts []string
+	for _, severity := range []string{"critical", "high", "medium", "low", "info"} {
+		if n := r.Counts[severity]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, severity))
+		}
+	}
+	if len(parts) == 0 {
+		return r.Level
+	}
+	return r.Level + " (" + strings.Join(parts, ", ") + ")"
+}
+
+func writeText(b *strings.Builder, r model.Result) {
+	fmt.Fprintf(b, "%s [%s]\n", r.Target, r.Status)
+	fmt.Fprintf(b, "  Protocol: %s confirmed=%t\n", strings.TrimSpace(r.Protocol+" "+r.ProtocolVersion), r.Confirmed)
+	if r.ServerName != "" {
+		fmt.Fprintf(b, "  Server: %s\n", strings.TrimSpace(r.ServerName+" "+r.ServerVersion))
+	}
+	fmt.Fprintf(b, "  Risk: %s\n", riskSummary(r.Risk))
+	bySeverity(r.Findings)
+	for _, f := range r.Findings {
+		subject := ""
+		if f.Subject != "" {
+			subject = " (" + f.Subject + ")"
+		}
+		fmt.Fprintf(b, "  [%s] %s: %s%s\n    %s\n    Remediation: %s\n", f.Severity, f.ID, f.Title, subject, f.Evidence, f.Remediation)
+	}
+	v := r.Inventory
+	fmt.Fprintf(b, "  Inventory: %d tools, %d resources, %d templates, %d prompts, %d skills, %d operations\n", len(v.Tools), len(v.Resources), len(v.Templates), len(v.Prompts), len(v.Skills), len(v.Operations))
+	for _, item := range v.Tools {
+		hints := ""
+		if len(item.CapabilityHints) > 0 {
+			hints = " [" + strings.Join(item.CapabilityHints, ", ") + "]"
+		}
+		fmt.Fprintf(b, "    Tool %s%s: %s\n", item.Name, hints, item.Description)
+	}
+	for _, item := range v.Resources {
+		fmt.Fprintf(b, "    Resource %s (%s): %s\n", item.Name, item.URI, item.Description)
+	}
+	for _, item := range v.Templates {
+		fmt.Fprintf(b, "    Resource template %s (%s): %s\n", item.Name, item.URITemplate, item.Description)
+	}
+	for _, item := range v.Prompts {
+		fmt.Fprintf(b, "    Prompt %s: %s\n", item.Name, item.Description)
+	}
+	for _, item := range v.Skills {
+		data, _ := json.Marshal(item) // Decoded from JSON, so it always encodes.
+		fmt.Fprintf(b, "    Skill: %s\n", data)
+	}
+	for _, item := range v.Operations {
+		fmt.Fprintf(b, "    Operation: %s\n", item)
+	}
+	if r.Instructions != "" {
+		fmt.Fprintf(b, "  Server instructions: %s\n", r.Instructions)
+	}
+	for _, c := range r.Checks {
+		fmt.Fprintf(b, "  Check %s: %s: %s\n", c.ID, c.Status, c.Detail)
+	}
+	for _, message := range r.Errors {
+		fmt.Fprintf(b, "  Error: %s\n", message)
 	}
 }
 
@@ -162,8 +194,8 @@ func escapePresentation(s string) string {
 	return b.String()
 }
 
-var htmlReport = template.Must(template.New("report").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>mcp-recon report</title><style>body{font:16px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;color:#17212b;background:#f6f8fa}section{background:white;padding:1rem;margin:1rem 0;border:1px solid #ccd5df}pre{white-space:pre-wrap;overflow-wrap:anywhere}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccd5df;text-align:left;padding:.5rem}</style></head><body><h1>mcp-recon report</h1>{{range .Results}}<section><h2>{{.Target}}</h2><p>Status: {{.Status}} · Protocol: {{.Protocol}} · Risk: {{.Risk.Level}} ({{.Risk.Score}})</p><p>Tools: {{len .Inventory.Tools}} · Resources: {{len .Inventory.Resources}} · Prompts: {{len .Inventory.Prompts}}</p><table><thead><tr><th>Severity</th><th>Finding</th><th>Evidence and remediation</th></tr></thead><tbody>{{range .Findings}}<tr><td>{{.Severity}}</td><td>{{.ID}}: {{.Title}}<br>{{.Subject}}</td><td>{{.Evidence}}<br>{{.Remediation}}</td></tr>{{end}}</tbody></table>{{range .Errors}}<p>Error: {{.}}</p>{{end}}</section>{{end}}<details><summary>Full sanitized report</summary><pre>{{.JSON}}</pre></details></body></html>`))
+var htmlReport = template.Must(template.New("report").Funcs(template.FuncMap{"risk": riskSummary}).Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>mcp-recon report</title><style>body{font:16px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;color:#17212b;background:#f6f8fa}section{background:white;padding:1rem;margin:1rem 0;border:1px solid #ccd5df}pre{white-space:pre-wrap;overflow-wrap:anywhere}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccd5df;text-align:left;padding:.5rem}</style></head><body><h1>mcp-recon report</h1>{{range .Results}}<section><h2>{{.Target}}</h2><p>Status: {{.Status}} · Protocol: {{.Protocol}} · Risk: {{risk .Risk}}</p><p>Tools: {{len .Inventory.Tools}} · Resources: {{len .Inventory.Resources}} · Templates: {{len .Inventory.Templates}} · Prompts: {{len .Inventory.Prompts}} · Skills: {{len .Inventory.Skills}} · Operations: {{len .Inventory.Operations}}</p><table><thead><tr><th>Severity</th><th>Finding</th><th>Evidence and remediation</th></tr></thead><tbody>{{range .Findings}}<tr><td>{{.Severity}}</td><td>{{.ID}}: {{.Title}}<br>{{.Subject}}</td><td>{{.Evidence}}<br>{{.Remediation}}</td></tr>{{end}}</tbody></table>{{range .Errors}}<p>Error: {{.}}</p>{{end}}</section>{{end}}<details><summary>Full sanitized report</summary><pre>{{.JSON}}</pre></details></body></html>`))
 
 func sarifReport(results []model.Result) map[string]any {
 	rules := []map[string]any{}

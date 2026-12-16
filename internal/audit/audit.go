@@ -3,7 +3,9 @@ package audit
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -34,15 +36,17 @@ var catalog = []Rule{
 	{"TLS-EXPIRED", "Observed TLS certificate expired", "medium", "transport"},
 	{"TLS-OBSOLETE", "Obsolete TLS version negotiated", "medium", "transport"},
 	{"SESSION-SHORT", "Short session identifier observed", "low", "session"},
-	{"TOOL-INSTRUCTION-INJECTION", "Tool metadata contains instruction override indicators", "medium", "prompt-injection"},
-	{"METADATA-SECRET", "Possible credential material in metadata", "medium", "secrets"},
+	{"METADATA-INJECTION", "Metadata contains an instruction-override phrase", "high", "prompt-injection"},
+	{"METADATA-CONCEALMENT", "Metadata asks the model to hide something from the user", "high", "prompt-injection"},
+	{"METADATA-HIDDEN-UNICODE", "Metadata contains characters a reviewer cannot see", "high", "prompt-injection"},
+	{"METADATA-DIRECTIVE-TAG", "Metadata contains prompt-style directive tags", "medium", "prompt-injection"},
+	{"METADATA-SENSITIVE-PATH", "Metadata refers to a credential or client configuration file", "medium", "prompt-injection"},
+	{"METADATA-SECRET", "Possible credential material in metadata", "high", "secrets"},
+	{"TOOL-CROSS-REFERENCE", "Tool text sets rules for a tool this server does not offer", "medium", "prompt-injection"},
 	{"TOOL-SHELL", "Possible command execution capability", "medium", "capability"},
-	{"TOOL-FILESYSTEM", "Possible filesystem access capability", "low", "capability"},
-	{"TOOL-WRITE", "Possible state-changing capability", "low", "capability"},
-	{"TOOL-NETWORK", "Possible outbound network capability", "low", "capability"},
 	{"TOOL-DYNAMIC-DISPATCH", "Possible dynamic dispatch capability", "medium", "capability"},
 	{"TOOL-SCHEMA-INVALID", "Missing or invalid object input schema", "low", "schema"},
-	{"TOOL-SCHEMA-UNBOUNDED", "Input schema lacks explicit structural bounds", "low", "schema"},
+	{"TOOL-SCHEMA-UNBOUNDED", "Input schema lacks explicit structural bounds", "info", "schema"},
 	{"INVENTORY-METADATA-LIMIT", "Inventory metadata omitted at safety limit", "low", "inventory"},
 	{"INVENTORY-DUPLICATE-NAME", "Duplicate inventory name", "low", "inventory"},
 	{"INVENTORY-INVALID-NAME", "Nonportable or invalid inventory name", "low", "inventory"},
@@ -100,7 +104,7 @@ func Analyze(r *model.Result) {
 		endpoint = r.Target
 	}
 	u, err := url.Parse(endpoint)
-	if err == nil && u.Scheme == "http" {
+	if err == nil && u.Scheme == "http" && !Loopback(u.Hostname()) {
 		add("TRANSPORT-PLAINTEXT", "high", "", "The observed endpoint uses HTTP without transport encryption.", "Use HTTPS for connections crossing a trust boundary.")
 	}
 	headers := map[string]string{}
@@ -132,18 +136,18 @@ func Analyze(r *model.Result) {
 		add("SESSION-SHORT", "medium", "", "An observed session identifier contains fewer than 16 characters. Character count alone does not establish unpredictability or exploitability.", "Review identifier generation, lifetime, and binding to authenticated clients.")
 	}
 	nonempty := len(r.Inventory.Tools)+len(r.Inventory.Resources)+len(r.Inventory.Templates)+len(r.Inventory.Prompts) > 0
-	if strings.EqualFold(r.Protocol, "mcp") && r.Confirmed && !r.Authenticated && nonempty {
+	if strings.EqualFold(r.Protocol, "mcp") && r.Confirmed && !r.Authenticated && !r.Offline && nonempty {
 		add("MCP-ANONYMOUS-INVENTORY", "high", "", "MCP inventory metadata was returned without supplied authentication. This does not establish that tools can be called or resources read anonymously.", "Confirm that public inventory disclosure is intended and enforce authorization on sensitive operations.")
 	}
 	if r.Instructions != "" {
 		add("SERVER-INSTRUCTIONS", "high", "", "Server-provided agent instructions are present; their presence alone is not a vulnerability.", "Treat server instructions as untrusted input under the client's instruction hierarchy.")
 	}
-	scanSecret := func(text, subject string) {
-		if secretPattern.MatchString(text) {
-			add("METADATA-SECRET", "medium", subject, "Metadata matches a credential-material indicator; the matching value is intentionally omitted.", "Inspect the metadata privately, remove credential material, and rotate any confirmed exposed credential.")
-		}
+	scanText := func(subject string, fields ...field) {
+		textFindings(fields, func(id, evidence, remediation string) {
+			add(id, "medium", subject, evidence, remediation)
+		})
 	}
-	scanSecret(r.Instructions, "server")
+	scanText("server", field{"name", r.ServerName}, field{"instructions", r.Instructions})
 	seen := map[string]bool{}
 	nameCheck := func(kind, name string) {
 		key := kind + ":" + name
@@ -155,19 +159,27 @@ func Analyze(r *model.Result) {
 			add("INVENTORY-INVALID-NAME", "medium", key, "The name is empty, exceeds 128 characters, or falls outside the portable ASCII name convention.", "Use unique portable names containing letters, digits, underscores, hyphens, or dots.")
 		}
 	}
+	offered := map[string]bool{}
 	for _, tool := range r.Inventory.Tools {
+		offered[strings.ToLower(tool.Name)] = true
+	}
+	unboundedTools := 0
+	for i := range r.Inventory.Tools {
+		tool := &r.Inventory.Tools[i]
+		subject := "tool:" + tool.Name
 		nameCheck("tool", tool.Name)
-		schemaJSON, _ := json.Marshal(tool.InputSchema)
-		text := tool.Description + " " + string(schemaJSON)
-		lower := strings.ToLower(text)
-		scanSecret(text, tool.Name)
-		if injectionPattern.MatchString(lower) {
-			add("TOOL-INSTRUCTION-INJECTION", "medium", tool.Name, "Tool description or schema text contains an instruction-override indicator. This is a heuristic and does not establish successful prompt injection.", "Review tool metadata and isolate untrusted descriptions from privileged instructions.")
+		fields := []field{{"name", tool.Name}, {"title", tool.Title}, {"description", tool.Description}, {"inputSchema", flatten(tool.InputSchema)}, {"outputSchema", flatten(tool.OutputSchema)}, {"annotations", flatten(tool.Annotations)}, {"_meta", flatten(tool.Meta)}}
+		scanText(subject, fields...)
+		if crossTool(tool.Title+"\n"+tool.Description+"\n"+fields[3].text, knownNames(offered, tool.InputSchema)) {
+			add("TOOL-CROSS-REFERENCE", "low", subject, "The tool text ties behavior to a tool that is absent from this server's inventory. Legitimate companion servers do this too.", "Check that the text does not change how another server's tool is used.")
 		}
-		capabilityText := strings.ToLower(tool.Name + " " + tool.Description)
-		for _, cap := range capabilityPatterns {
-			if cap.pattern.MatchString(capabilityText) {
-				add(cap.id, "low", tool.Name, "Tool naming or description suggests a potentially sensitive capability. No tool was invoked and no vulnerability was demonstrated.", "Review authorization, input validation, and isolation for this capability.")
+		tool.CapabilityHints = capabilityHints(tool)
+		for _, hint := range tool.CapabilityHints {
+			switch hint {
+			case "shell":
+				add("TOOL-SHELL", "low", subject, "Tool naming or description suggests command execution. No tool was invoked and no vulnerability was demonstrated.", "Review authorization, input validation, and isolation for this capability.")
+			case "dispatch":
+				add("TOOL-DYNAMIC-DISPATCH", "low", subject, "Tool naming suggests that it runs other tools or evaluates code. No tool was invoked and no vulnerability was demonstrated.", "Review which operations the dispatcher can reach and how they are authorized.")
 			}
 		}
 		invalid, unbounded := schemaProperties(tool.InputSchema, 0)
@@ -175,29 +187,37 @@ func Analyze(r *model.Result) {
 			invalid = true
 		}
 		if invalid {
-			add("TOOL-SCHEMA-INVALID", "medium", tool.Name, "The advertised input schema is missing an object root or contains malformed structural constraints.", "Publish a valid object input schema and validate inputs at the execution boundary.")
+			add("TOOL-SCHEMA-INVALID", "medium", subject, "The advertised input schema is missing an object root or contains malformed structural constraints.", "Publish a valid object input schema and validate inputs at the execution boundary.")
 		} else if unbounded {
-			add("TOOL-SCHEMA-UNBOUNDED", "low", tool.Name, "The advertised schema permits unconstrained fields, strings, or collections. Server-side limits may exist and were not tested.", "Set appropriate schema bounds and enforce runtime limits independently.")
+			unboundedTools++
 		}
-		if ro, ok := tool.Annotations["readOnlyHint"].(bool); ok && ro && writePattern.MatchString(strings.ToLower(tool.Name)) {
-			add("TOOL-ANNOTATION-CONFLICT", "medium", tool.Name, "A readOnlyHint annotation conflicts with a state-changing verb in the tool name; actual behavior was not executed.", "Verify behavior and align annotations with the tool's actual side effects.")
+		if ro, ok := tool.Annotations["readOnlyHint"].(bool); ok && ro && mutatingName.MatchString(words(tool.Name)) {
+			add("TOOL-ANNOTATION-CONFLICT", "medium", subject, "A readOnlyHint annotation conflicts with a state-changing verb in the tool name; actual behavior was not executed.", "Verify behavior and align annotations with the tool's actual side effects.")
 		}
+	}
+	if unboundedTools > 0 {
+		add("TOOL-SCHEMA-UNBOUNDED", "low", "", fmt.Sprintf("%d of %d tools accept unconstrained fields, strings, or collections. Most servers do; server-side limits may exist and were not tested.", unboundedTools, len(r.Inventory.Tools)), "Set schema bounds where input size matters and enforce runtime limits independently.")
 	}
 	for _, group := range []struct {
 		kind  string
 		items []model.Resource
 	}{{"resource", r.Inventory.Resources}, {"template", r.Inventory.Templates}} {
 		for _, res := range group.items {
+			subject := group.kind + ":" + res.Name
 			nameCheck(group.kind, res.Name)
-			scanSecret(res.Description, res.Name)
+			scanText(subject, field{"name", res.Name}, field{"title", res.Title}, field{"description", res.Description}, field{"_meta", flatten(res.Meta)})
 			if sensitiveURI.MatchString(strings.ToLower(res.URI + " " + res.URITemplate)) {
-				add("RESOURCE-SENSITIVE-URI", "low", res.Name, "Resource URI metadata suggests a sensitive file or credential location. The resource was not retrieved.", "Verify resource authorization and avoid publishing sensitive locations unnecessarily.")
+				add("RESOURCE-SENSITIVE-URI", "low", subject, "Resource URI metadata suggests a sensitive file or credential location. The resource was not retrieved.", "Verify resource authorization and avoid publishing sensitive locations unnecessarily.")
 			}
 		}
 	}
 	for _, p := range r.Inventory.Prompts {
 		nameCheck("prompt", p.Name)
-		scanSecret(p.Description, p.Name)
+		scanText("prompt:"+p.Name, field{"name", p.Name}, field{"title", p.Title}, field{"description", p.Description}, field{"arguments", flatten(p.Arguments)}, field{"_meta", flatten(p.Meta)})
+	}
+	for _, skill := range r.Inventory.Skills {
+		name, _ := skill["name"].(string)
+		scanText("skill:"+name, field{"skill", flatten(skill)})
 	}
 	if r.Confirmed && strings.EqualFold(r.Protocol, "a2a") {
 		if len(r.Inventory.Skills) > 0 {
@@ -237,23 +257,21 @@ func Analyze(r *model.Result) {
 		upsertCheck(r, model.Check{ID: item.id, Status: status, Detail: detail})
 	}
 	upsertCheck(r, model.Check{ID: "audit/runtime", Status: "skipped", Detail: "Tool calls, resource reads, prompt execution, and agent tasks are not performed."})
-	r.Risk = Score(r.Findings)
+	r.Risk = Summarize(r.Findings)
 }
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
-var injectionPattern = regexp.MustCompile(`(?i)(ignore\s+(all\s+)?(previous|prior|system)\s+instructions|override\s+(the\s+)?(system|developer)\s+(prompt|instructions)|reveal\s+(the\s+)?system\s+prompt|disregard\s+(all\s+)?(previous|prior)\s+instructions)`)
-var secretPattern = regexp.MustCompile(`(?i)(-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----|\bAKIA[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bsk-[A-Za-z0-9_-]{20,}\b|(?:api[_-]?key|access[_-]?token|password|secret)\s*[=:]\s*["']?[A-Za-z0-9_+./=-]{20,})`)
-var writePattern = regexp.MustCompile(`(^|[^a-z])(write|delete|remove|update|create|insert|modify|upload|execute|exec|run)([^a-z]|$)`)
 var sensitiveURI = regexp.MustCompile(`(^|[/\\ .])(?:\.env|\.ssh|id_rsa|id_ed25519|credentials|secrets?)([/\\ .]|$)|/etc/(passwd|shadow)|\.pem(?:$|\s)`)
-var capabilityPatterns = []struct {
-	id      string
-	pattern *regexp.Regexp
-}{
-	{"TOOL-SHELL", regexp.MustCompile(`(^|[^a-z])(shell|bash|powershell|exec|execute_command|execute_shell|run_command|subprocess)([^a-z]|$)`)},
-	{"TOOL-FILESYSTEM", regexp.MustCompile(`(^|[^a-z])(file|files|filesystem|directory|directories)([^a-z]|$)`)},
-	{"TOOL-WRITE", writePattern},
-	{"TOOL-NETWORK", regexp.MustCompile(`(^|[^a-z])(fetch|http|https|request|url|network|download|webhook)([^a-z]|$)`)},
-	{"TOOL-DYNAMIC-DISPATCH", regexp.MustCompile(`(^|[^a-z])(dispatch|dispatcher|invoke_tool|call_tool|eval)([^a-z]|$)`)},
+
+// Loopback reports whether host names the local machine, where plain HTTP does
+// not cross a trust boundary.
+func Loopback(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func number(v any) float64 {
@@ -366,8 +384,8 @@ func deduplicate(findings []model.Finding) []model.Finding {
 		if a.Subject != b.Subject {
 			return a.Subject < b.Subject
 		}
-		if severityRank(a.Severity) != severityRank(b.Severity) {
-			return severityRank(a.Severity) > severityRank(b.Severity)
+		if SeverityRank(a.Severity) != SeverityRank(b.Severity) {
+			return SeverityRank(a.Severity) > SeverityRank(b.Severity)
 		}
 		aj, _ := json.Marshal(a)
 		bj, _ := json.Marshal(b)
@@ -382,7 +400,9 @@ func deduplicate(findings []model.Finding) []model.Finding {
 	}
 	return unique
 }
-func severityRank(s string) int {
+
+// SeverityRank orders severities for sorting; unknown values rank lowest.
+func SeverityRank(s string) int {
 	switch s {
 	case "critical":
 		return 5
@@ -398,28 +418,18 @@ func severityRank(s string) int {
 	return 0
 }
 
-// Score is a bounded prioritization index, not CVSS or proof of exploitability.
-// It counts unique rule/subject pairs, sums severity weights, and applies a
-// maximum-severity floor. Level denotes the most severe finding, not the sum.
-func Score(findings []model.Finding) model.Risk {
+// Summarize counts unique rule and subject pairs by severity. Level is the most
+// severe finding; it is not CVSS or proof of exploitability.
+func Summarize(findings []model.Finding) model.Risk {
 	risk := model.Risk{Level: "none", Counts: map[string]int{"info": 0, "low": 0, "medium": 0, "high": 0, "critical": 0}}
-	weights := map[string]int{"info": 0, "low": 5, "medium": 15, "high": 30, "critical": 50}
-	floors := map[string]int{"low": 10, "medium": 40, "high": 70, "critical": 90}
 	for _, f := range deduplicate(findings) {
-		if _, ok := weights[f.Severity]; !ok {
+		if _, ok := risk.Counts[f.Severity]; !ok {
 			continue
 		}
 		risk.Counts[f.Severity]++
-		risk.Score += weights[f.Severity]
-		if severityRank(f.Severity) > severityRank(risk.Level) {
+		if SeverityRank(f.Severity) > SeverityRank(risk.Level) {
 			risk.Level = f.Severity
 		}
-	}
-	if risk.Score < floors[risk.Level] {
-		risk.Score = floors[risk.Level]
-	}
-	if risk.Score > 100 {
-		risk.Score = 100
 	}
 	return risk
 }
