@@ -137,6 +137,12 @@ func TestSARIFResultsAndIncompleteInvocation(t *testing.T) {
 	if len(run.Invocations) != 1 || run.Invocations[0].ExecutionSuccessful {
 		t.Fatal("incomplete scan reported successful")
 	}
+	for _, result := range run.Results {
+		location, _ := json.Marshal(result.Locations[0])
+		if !strings.Contains(string(location), `"physicalLocation":{"artifactLocation":{"uri":"mcp-recon/example.test/mcp"},"region":{"startLine":1}}`) {
+			t.Fatalf("GitHub rejects results without a physical location: %s", location)
+		}
+	}
 	if len(run.Results) != 2 || run.Results[1].Level != "error" || len(run.Results[1].Locations) == 0 || run.Results[1].PartialFingerprints["mcp-recon/v1"] == "" {
 		t.Fatalf("missing SARIF result detail: %s", b.String())
 	}
@@ -466,6 +472,18 @@ func TestTextPutsSevereFindingsFirstWithoutEmptyLabels(t *testing.T) {
 	for _, want := range []string{"Risk: high (1 high, 1 info)", "Tool read [filesystem]"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in %s", want, out)
+		}
+	}
+}
+
+func TestSARIFPathIsAlwaysRelative(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://h.test:8443/a/../mcp": "mcp-recon/h.test_8443/a/mcp",
+		"local:~/.cursor/mcp.json":     "mcp-recon/local__/.cursor/mcp.json",
+		"/etc/x":                       "mcp-recon/etc/x",
+	} {
+		if got := sarifPath(in); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
 		}
 	}
 }

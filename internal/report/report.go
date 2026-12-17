@@ -197,6 +197,27 @@ func escapePresentation(s string) string {
 var htmlReport = template.Must(template.New("report").Funcs(template.FuncMap{"risk": riskSummary}).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>mcp-recon report</title><style>body{font:16px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;color:#17212b;background:#f6f8fa}section{background:white;padding:1rem;margin:1rem 0;border:1px solid #ccd5df}pre{white-space:pre-wrap;overflow-wrap:anywhere}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccd5df;text-align:left;padding:.5rem}</style></head><body><h1>mcp-recon report</h1>{{range .Results}}<section><h2>{{.Target}}</h2><p>Status: {{.Status}} · Protocol: {{.Protocol}} · Risk: {{risk .Risk}}</p><p>Tools: {{len .Inventory.Tools}} · Resources: {{len .Inventory.Resources}} · Templates: {{len .Inventory.Templates}} · Prompts: {{len .Inventory.Prompts}} · Skills: {{len .Inventory.Skills}} · Operations: {{len .Inventory.Operations}}</p><table><thead><tr><th>Severity</th><th>Finding</th><th>Evidence and remediation</th></tr></thead><tbody>{{range .Findings}}<tr><td>{{.Severity}}</td><td>{{.ID}}: {{.Title}}<br>{{.Subject}}</td><td>{{.Evidence}}<br>{{.Remediation}}</td></tr>{{end}}</tbody></table>{{range .Errors}}<p>Error: {{.}}</p>{{end}}</section>{{end}}<details><summary>Full sanitized report</summary><pre>{{.JSON}}</pre></details></body></html>`))
 
+// sarifPath maps a scan target to a relative artifact path. GitHub code scanning
+// rejects results without a physical location, and a target has no source file.
+func sarifPath(target string) string {
+	if i := strings.Index(target, "://"); i >= 0 {
+		target = target[i+3:]
+	}
+	path := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./", r) {
+			return r
+		}
+		return '_'
+	}, target)
+	var parts []string
+	for _, part := range strings.Split(path, "/") {
+		if part != "" && part != "." && part != ".." {
+			parts = append(parts, part)
+		}
+	}
+	return "mcp-recon/" + strings.Join(parts, "/")
+}
+
 func sarifReport(results []model.Result) map[string]any {
 	rules := []map[string]any{}
 	findings := []map[string]any{}
@@ -228,7 +249,7 @@ func sarifReport(results []model.Result) map[string]any {
 				level = "note"
 			}
 			digest := sha256.Sum256([]byte(r.Target + "\x00" + f.ID + "\x00" + f.Subject))
-			findings = append(findings, map[string]any{"ruleId": f.ID, "ruleIndex": ruleIndices[f.ID], "level": level, "message": map[string]string{"text": f.Title + ": " + f.Evidence}, "locations": []any{map[string]any{"logicalLocations": []any{map[string]string{"name": r.Target, "fullyQualifiedName": r.Target + "#" + f.Subject, "kind": "resource"}}}}, "partialFingerprints": map[string]string{"mcp-recon/v1": hex.EncodeToString(digest[:])}, "properties": map[string]string{"confidence": f.Confidence, "category": f.Category, "remediation": f.Remediation}})
+			findings = append(findings, map[string]any{"ruleId": f.ID, "ruleIndex": ruleIndices[f.ID], "level": level, "message": map[string]string{"text": f.Title + ": " + f.Evidence}, "locations": []any{map[string]any{"physicalLocation": map[string]any{"artifactLocation": map[string]string{"uri": sarifPath(r.Target)}, "region": map[string]int{"startLine": 1}}, "logicalLocations": []any{map[string]string{"name": r.Target, "fullyQualifiedName": r.Target + "#" + f.Subject, "kind": "resource"}}}}, "partialFingerprints": map[string]string{"mcp-recon/v1": hex.EncodeToString(digest[:])}, "properties": map[string]string{"confidence": f.Confidence, "category": f.Category, "remediation": f.Remediation}})
 		}
 	}
 	return map[string]any{"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": []any{map[string]any{"tool": map[string]any{"driver": map[string]any{"name": "mcp-recon", "version": model.Version, "rules": rules}}, "invocations": []any{map[string]any{"executionSuccessful": success}}, "results": findings}}}
