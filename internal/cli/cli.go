@@ -119,6 +119,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return configCommand(rest, stdout, stderr)
 	case "local":
 		return localCommand(rest, stdout, stderr)
+	case "inspect":
+		return inspectCommand(rest, stdin, stdout, stderr)
 	case "diff":
 		return diffCommand(rest, stdout, stderr)
 	case "scan", "discover":
@@ -359,6 +361,65 @@ func localCommand(args []string, out, errOut io.Writer) int {
 		return fail(errOut, e)
 	}
 	return exitCode([]model.Result{r}, threshold)
+}
+func inspectCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+	f := flags("inspect")
+	var files stringList
+	var output string
+	name, format, threshold := "saved-inventory", "text", "none"
+	f.Var(&files, "file", "saved listing")
+	f.StringVar(&name, "name", name, "report target name")
+	f.StringVar(&output, "output", "", "report file")
+	f.StringVar(&format, "format", format, "report format")
+	f.StringVar(&threshold, "fail-on", threshold, "severity threshold")
+	if f.Parse(args) != nil || f.NArg() != 0 || len(files) == 0 || name == "" {
+		return fail(errOut, errors.New("inspect requires --file FILE and valid report options"))
+	}
+	if !validSeverity(threshold) || !validFormat(format) {
+		return fail(errOut, errors.New("unsupported severity or report format"))
+	}
+	documents := make([][]byte, 0, len(files))
+	budget := int64(maxInspectBytes)
+	for _, path := range files {
+		document, e := readInput(path, stdin, budget)
+		if e != nil {
+			return fail(errOut, e)
+		}
+		budget -= int64(len(document))
+		documents = append(documents, document)
+	}
+	results := []model.Result{scanner.Inspect(name, documents)}
+	if e := render(out, output, format, results); e != nil {
+		return fail(errOut, e)
+	}
+	return exitCode(results, threshold)
+}
+
+const maxInspectBytes = 32 << 20
+
+// readInput reads a regular file, or standard input for "-", up to max bytes.
+func readInput(path string, stdin io.Reader, max int64) ([]byte, error) {
+	r := stdin
+	if path != "-" {
+		// Check before opening: opening a named pipe would block.
+		if st, e := os.Stat(path); e != nil || !st.Mode().IsRegular() {
+			return nil, errors.New("input must be a readable regular file")
+		}
+		f, e := os.Open(path)
+		if e != nil {
+			return nil, errors.New("cannot open input file")
+		}
+		defer f.Close()
+		r = f
+	}
+	data, e := io.ReadAll(io.LimitReader(r, max+1))
+	if e != nil {
+		return nil, errors.New("cannot read input")
+	}
+	if int64(len(data)) > max {
+		return nil, errors.New("input exceeds the 32 MiB total limit")
+	}
+	return data, nil
 }
 func validSeverity(s string) bool {
 	for _, v := range []string{"none", "info", "low", "medium", "high", "critical"} {

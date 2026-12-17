@@ -63,31 +63,8 @@ func enumerateList(ctx context.Context, client *transport.Client, cfg config.Con
 		if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			return errors.New("inventory collection is missing or null")
 		}
-		// Decode one entry at a time: a bounded response may still contain
-		// millions of tiny entries that must not all allocate RawMessages.
-		items := json.NewDecoder(bytes.NewReader(raw))
-		opening, err := items.Token()
-		if err != nil || opening != json.Delim('[') {
-			return errors.New("inventory collection must be an array")
-		}
-		for items.More() {
-			if *remaining == 0 {
-				return errors.New("global inventory item limit reached")
-			}
-			var item json.RawMessage
-			if err := items.Decode(&item); err != nil {
-				return errors.New("invalid inventory entry")
-			}
-			// Charge raw entry bytes before expanding arbitrary JSON trees. The
-			// shared budget includes every collection and previously retained page.
-			if int64(len(item)) > *remainingBytes {
-				return errInventoryBudget
-			}
-			*remainingBytes -= int64(len(item))
-			*remaining-- // Omission markers are retained inventory entries too.
-			if err = appendItem(r, method, item); err != nil {
-				return err
-			}
+		if err := appendItems(r, method, raw, remaining, remainingBytes); err != nil {
+			return err
 		}
 		next := ""
 		if value, exists := response["nextCursor"]; exists {
@@ -111,6 +88,38 @@ func enumerateList(ctx context.Context, client *transport.Client, cfg config.Con
 		}
 	}
 	return errors.New("pagination page limit reached with more pages available")
+}
+
+// appendItems retains the entries of one JSON array within the shared item and
+// byte budgets.
+func appendItems(r *model.Result, method string, raw json.RawMessage, remaining *int, remainingBytes *int64) error {
+	// Decode one entry at a time: a bounded response may still contain
+	// millions of tiny entries that must not all allocate RawMessages.
+	items := json.NewDecoder(bytes.NewReader(raw))
+	opening, err := items.Token()
+	if err != nil || opening != json.Delim('[') {
+		return errors.New("inventory collection must be an array")
+	}
+	for items.More() {
+		if *remaining == 0 {
+			return errors.New("global inventory item limit reached")
+		}
+		var item json.RawMessage
+		if err := items.Decode(&item); err != nil {
+			return errors.New("invalid inventory entry")
+		}
+		// Charge raw entry bytes before expanding arbitrary JSON trees. The
+		// shared budget includes every collection and previously retained page.
+		if int64(len(item)) > *remainingBytes {
+			return errInventoryBudget
+		}
+		*remainingBytes -= int64(len(item))
+		*remaining-- // Omission markers are retained inventory entries too.
+		if err = appendItem(r, method, item); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Limits apply before decoding into map[string]any. Counting tokens avoids
