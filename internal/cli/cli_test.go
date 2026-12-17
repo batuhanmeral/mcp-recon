@@ -183,3 +183,29 @@ func TestOAuthHelpAndRules(t *testing.T) {
 		}
 	}
 }
+
+func TestDiffFailOnDrift(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, description string) string {
+		path := filepath.Join(dir, name)
+		body := fmt.Sprintf(`{"schema_version":"1.0","results":[{"schema_version":"1.0","target":"t","status":"complete","inventory":{"tools":[{"name":"a\\nb","description":%q}]}}]}`, description)
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	a, b := write("a.json", "one"), write("b.json", "two")
+	for _, tc := range []struct {
+		after string
+		flags []string
+		code  int
+	}{{b, nil, 0}, {b, []string{"--fail-on-drift"}, 1}, {a, []string{"--fail-on-drift"}, 0}} {
+		code, out, err := run(t, append([]string{"diff", "--before", a, "--after", tc.after}, tc.flags...)...)
+		if code != tc.code || err != "" {
+			t.Fatalf("%v: code=%d out=%s err=%s", tc, code, out, err)
+		}
+		if tc.after == b && !strings.Contains(out, `~ t tool a\nb (description)`) {
+			t.Fatalf("changed field or escaping missing: %s", out)
+		}
+	}
+}

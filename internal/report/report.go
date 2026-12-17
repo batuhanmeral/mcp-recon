@@ -171,6 +171,10 @@ func writeText(b *strings.Builder, r model.Result) {
 	}
 }
 
+// Escape makes line breaks and invisible characters in server text visible, so
+// that a name cannot forge report lines.
+func Escape(s string) string { return escapePresentation(s) }
+
 // escapePresentation is applied inside the redaction copy, after explicit
 // secrets are masked and before generic redaction removes terminal controls.
 func escapePresentation(s string) string {

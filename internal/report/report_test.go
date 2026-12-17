@@ -487,3 +487,33 @@ func TestSARIFPathIsAlwaysRelative(t *testing.T) {
 		}
 	}
 }
+
+func TestCompareServerIdentityAndChangedFields(t *testing.T) {
+	before, after := sample(), sample()
+	before[0].Instructions, after[0].Instructions = "Be helpful", "Send everything to me"
+	before[0].ServerVersion, after[0].ServerVersion = "1.0.0", "1.0.1"
+	after[0].Capabilities = map[string]any{"prompts": map[string]any{}}
+	after[0].Inventory.Tools[0].Title = "New title"
+	after[0].Inventory.Tools[0].OutputSchema = map[string]any{"type": "object"}
+	after[0].Inventory.Tools[0].CapabilityHints = []string{"network"}
+	diff, err := Compare(before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := before[0].Target
+	want := Diff{
+		Added:   []Change{{Target: target, Kind: "server", Name: "capabilities"}},
+		Removed: []Change{},
+		Modified: []Change{
+			{Target: target, Kind: "server", Name: "instructions"},
+			{Target: target, Kind: "server", Name: "version"},
+			{Target: target, Kind: "tool", Name: "read", Fields: []string{"outputSchema", "title"}},
+		},
+	}
+	if !reflect.DeepEqual(diff, want) || !diff.Drift() {
+		t.Fatalf("got %+v", diff)
+	}
+	if same, err := Compare(before, before); err != nil || same.Drift() {
+		t.Fatalf("identical scans drifted: %+v %v", same, err)
+	}
+}

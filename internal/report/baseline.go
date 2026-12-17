@@ -18,12 +18,20 @@ type Change struct {
 	Target string `json:"target"`
 	Kind   string `json:"kind"`
 	Name   string `json:"name"`
+	// Fields names the top-level fields that differ in a modified entry.
+	Fields []string `json:"fields,omitempty"`
 }
+
+type identity struct{ target, kind, name string }
+
 type Diff struct {
 	Added    []Change `json:"added"`
 	Removed  []Change `json:"removed"`
 	Modified []Change `json:"modified"`
 }
+
+// Drift reports whether the two scans differ.
+func (d Diff) Drift() bool { return len(d.Added)+len(d.Removed)+len(d.Modified) > 0 }
 
 // Load accepts only the versioned JSON report format, with a fixed size limit
 // and strict field validation. Comparison separately requires complete scans.
@@ -66,7 +74,7 @@ func Load(path string) ([]model.Result, error) {
 	return sanitized(envelope.Results), nil
 }
 
-// Compare reports inventory and finding changes only for complete scans. Missing
+// Compare reports server, inventory and finding changes only for complete scans. Missing
 // previously scanned targets are errors, because absence is not proof of removal.
 func Compare(before, after []model.Result) (Diff, error) {
 	diff := Diff{Added: []Change{}, Removed: []Change{}, Modified: []Change{}}
@@ -102,14 +110,16 @@ func Compare(before, after []model.Result) (Diff, error) {
 	for key, value := range current {
 		previous, ok := old[key]
 		if !ok {
-			diff.Added = append(diff.Added, key)
+			diff.Added = append(diff.Added, key.change())
 		} else if previous != value {
-			diff.Modified = append(diff.Modified, key)
+			change := key.change()
+			change.Fields = changedFields(previous, value)
+			diff.Modified = append(diff.Modified, change)
 		}
 	}
 	for key := range old {
 		if _, ok := current[key]; !ok {
-			diff.Removed = append(diff.Removed, key)
+			diff.Removed = append(diff.Removed, key.change())
 		}
 	}
 	for _, list := range [][]Change{diff.Added, diff.Removed, diff.Modified} {
@@ -127,11 +137,35 @@ func Compare(before, after []model.Result) (Diff, error) {
 	return diff, nil
 }
 
-func indexInventory(results []model.Result) (map[Change]string, error) {
-	index := map[Change]string{}
+func (k identity) change() Change { return Change{Target: k.target, Kind: k.kind, Name: k.name} }
+
+// changedFields compares two JSON objects key by key. Other values have no
+// fields to name and return nil.
+func changedFields(before, after string) []string {
+	var a, b map[string]json.RawMessage
+	if json.Unmarshal([]byte(before), &a) != nil || json.Unmarshal([]byte(after), &b) != nil {
+		return nil
+	}
+	var fields []string
+	for name, value := range a {
+		if !bytes.Equal(value, b[name]) {
+			fields = append(fields, name)
+		}
+	}
+	for name := range b {
+		if _, ok := a[name]; !ok {
+			fields = append(fields, name)
+		}
+	}
+	sort.Strings(fields)
+	return fields
+}
+
+func indexInventory(results []model.Result) (map[identity]string, error) {
+	index := map[identity]string{}
 	for _, r := range results {
 		add := func(kind, name string, value any) error {
-			key := Change{r.Target, kind, name}
+			key := identity{r.Target, kind, name}
 			if _, ok := index[key]; ok {
 				return fmt.Errorf("duplicate %s identity in baseline", kind)
 			}
@@ -142,7 +176,21 @@ func indexInventory(results []model.Result) (map[Change]string, error) {
 			index[key] = string(data)
 			return nil
 		}
+		// A server can keep its tools and still change what it tells the model.
+		for _, v := range []struct{ name, value string }{{"name", r.ServerName}, {"version", r.ServerVersion}, {"protocol_version", r.ProtocolVersion}, {"instructions", r.Instructions}} {
+			if v.value != "" {
+				if err := add("server", v.name, v.value); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if len(r.Capabilities) > 0 {
+			if err := add("server", "capabilities", r.Capabilities); err != nil {
+				return nil, err
+			}
+		}
 		for _, v := range r.Inventory.Tools {
+			v.CapabilityHints = nil // Derived from fields that are compared already.
 			if err := add("tool", v.Name, v); err != nil {
 				return nil, err
 			}

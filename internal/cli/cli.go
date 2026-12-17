@@ -380,6 +380,8 @@ func diffCommand(args []string, out, errOut io.Writer) int {
 	f := flags("diff")
 	var before, after string
 	format := "text"
+	failOnDrift := false
+	f.BoolVar(&failOnDrift, "fail-on-drift", false, "exit 1 when anything changed")
 	f.StringVar(&before, "before", "", "baseline")
 	f.StringVar(&after, "after", "", "current")
 	f.StringVar(&format, "format", format, "text or json")
@@ -404,18 +406,25 @@ func diffCommand(args []string, out, errOut io.Writer) int {
 		}
 	} else {
 		var buf strings.Builder
-		fmt.Fprintf(&buf, "Inventory drift: %d added, %d removed, %d modified\n", len(d.Added), len(d.Removed), len(d.Modified))
+		fmt.Fprintf(&buf, "Drift: %d added, %d removed, %d modified\n", len(d.Added), len(d.Removed), len(d.Modified))
 		for _, entry := range []struct {
 			label   string
 			changes []report.Change
 		}{{"+", d.Added}, {"-", d.Removed}, {"~", d.Modified}} {
 			for _, v := range entry.changes {
-				fmt.Fprintf(&buf, "%s %s %s %s\n", entry.label, v.Target, v.Kind, v.Name)
+				fmt.Fprintf(&buf, "%s %s %s %s", entry.label, v.Target, v.Kind, report.Escape(v.Name))
+				if len(v.Fields) > 0 {
+					fmt.Fprintf(&buf, " (%s)", report.Escape(strings.Join(v.Fields, ", ")))
+				}
+				buf.WriteByte('\n')
 			}
 		}
 		if _, e = io.WriteString(out, report.Redact(buf.String())); e != nil {
 			return fail(errOut, e)
 		}
+	}
+	if failOnDrift && d.Drift() {
+		return 1
 	}
 	return 0
 }
