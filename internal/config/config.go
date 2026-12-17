@@ -41,7 +41,8 @@ func Defaults() Config {
 	return Config{TimeoutSeconds: 10, IntervalMS: 250, MaxRequests: 32, MaxPages: 5, MaxItems: 500, MaxBodyBytes: 2 << 20, MaxInventoryBytes: 4 << 20, Concurrency: 2, Paths: []string{"/mcp", "/sse", "/.well-known/agent-card.json", "/.well-known/agent.json", "/openapi.json"}, Format: "text", FailOn: "none", Mode: "scan"}
 }
 
-func readJSON(path string) ([]byte, error) {
+func readJSON(path string, max int64) ([]byte, error) {
+	tooLarge := fmt.Errorf("configuration exceeds %d MiB limit", max>>20)
 	stBefore, e := os.Stat(path)
 	if e != nil || !stBefore.Mode().IsRegular() {
 		return nil, errors.New("configuration must be a readable regular file")
@@ -55,15 +56,15 @@ func readJSON(path string) ([]byte, error) {
 	if e != nil || !st.Mode().IsRegular() {
 		return nil, errors.New("configuration must be a regular file")
 	}
-	if st.Size() > maxConfigBytes {
-		return nil, errors.New("configuration exceeds 1 MiB limit")
+	if st.Size() > max {
+		return nil, tooLarge
 	}
-	b, e := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	b, e := io.ReadAll(io.LimitReader(f, max+1))
 	if e != nil {
 		return nil, errors.New("cannot read configuration file")
 	}
-	if len(b) > maxConfigBytes {
-		return nil, errors.New("configuration exceeds 1 MiB limit")
+	if int64(len(b)) > max {
+		return nil, tooLarge
 	}
 	return b, nil
 }
@@ -86,7 +87,7 @@ func decode(b []byte, dst any, strict bool) error {
 }
 func Load(path string) (Config, error) {
 	c := Defaults()
-	b, e := readJSON(path)
+	b, e := readJSON(path, maxConfigBytes)
 	if e != nil {
 		return c, e
 	}

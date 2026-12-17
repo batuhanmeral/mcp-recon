@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,7 +134,7 @@ func TestRejectNonRegularAndOversizedLocalFiles(t *testing.T) {
 	if _, e := ParseLocal(t.TempDir()); e == nil {
 		t.Fatal("directory accepted")
 	}
-	if _, e := ParseLocal(writeConfig(t, strings.Repeat(" ", 1048577))); e == nil {
+	if _, e := ParseLocal(writeConfig(t, strings.Repeat(" ", maxLocalBytes+1))); e == nil {
 		t.Fatal("oversized inventory accepted")
 	}
 	if _, e := Load(t.TempDir()); e == nil {
@@ -165,7 +166,7 @@ func TestLocalCredentialFilePermissions(t *testing.T) {
 	}
 	found := false
 	for _, f := range inv.Findings {
-		if f.ID == "local-readable-credentials" {
+		if f.ID == "LOCAL-READABLE-CREDENTIALS" {
 			found = true
 		}
 	}
@@ -200,7 +201,7 @@ func TestLocalURLPathSecretsRedacted(t *testing.T) {
 	}
 	flagged := map[string]bool{}
 	for _, f := range inv.Findings {
-		if f.ID == "local-plaintext-credentials" {
+		if f.ID == "LOCAL-PLAINTEXT-CREDENTIALS" {
 			flagged[f.Subject] = true
 		}
 	}
@@ -233,5 +234,117 @@ func TestInventoryByteBudgetConfig(t *testing.T) {
 	_ = json.Unmarshal(b, &fields)
 	if fields["max_inventory_bytes"] != float64(4<<20) {
 		t.Fatal("default inventory budget must be 4 MiB")
+	}
+}
+
+// localIDs returns "RULE" lists per server for one configuration body.
+func localIDs(t *testing.T, servers string) map[string]string {
+	t.Helper()
+	inv, e := ParseLocal(writeConfig(t, `{"mcpServers":{`+servers+`}}`))
+	if e != nil {
+		t.Fatalf("%s: %v", servers, e)
+	}
+	ids := map[string]string{}
+	for _, s := range inv.Servers {
+		ids[s.Name] = ""
+	}
+	for _, f := range inv.Findings {
+		if f.Title == "" || f.Severity == "" {
+			t.Errorf("rule %s is not in the catalog", f.ID)
+		}
+		ids[f.Subject] = strings.TrimSpace(ids[f.Subject] + " " + strings.TrimPrefix(f.ID, "LOCAL-"))
+	}
+	return ids
+}
+
+func TestLocalCredentialClassification(t *testing.T) {
+	const literal = "PLAINTEXT-CREDENTIALS"
+	pat := "ghp_" + strings.Repeat("a", 36)
+	for server, want := range map[string]string{
+		`"a":{"url":"https://e.org/mcp","headers":{"Authorization":"Bearer ${TOKEN}"}}`:          "",
+		`"a":{"url":"https://e.org/mcp","headers":{"Authorization":"Bearer abcdef123456"}}`:      literal,
+		`"a":{"url":"https://e.org/mcp?version=2"}`:                                              "",
+		`"a":{"url":"https://e.org/mcp?api_key=${KEY}"}`:                                         "",
+		`"a":{"url":"https://e.org/mcp?api_key=abc123"}`:                                         literal,
+		`"a":{"url":"https://${HOST}/mcp"}`:                                                      "",
+		`"a":{"command":"node","env":{"OPENAI_KEY":"abcdefghijk"}}`:                              literal,
+		`"a":{"command":"node","env":{"GITHUB_PAT":"` + pat + `"}}`:                              literal,
+		`"a":{"command":"node","env":{"HARMLESS":"` + pat + `"}}`:                                literal,
+		`"a":{"command":"node","env":{"API_KEY":"$API_KEY","B_TOKEN":"%B_TOKEN%"}}`:              "",
+		`"a":{"command":"node","env":{"API_KEY":"${API_KEY:-realsecret}"}}`:                      literal,
+		`"a":{"command":"node","env":{"API_KEY":"${API_KEY:-}"}}`:                                "",
+		`"a":{"command":"node","env":{"API_KEY":"YOUR_API_KEY","B_TOKEN":"<token>"}}`:            "",
+		`"a":{"command":"node","env":{"MAX_TOKENS":"4096","USE_TOKEN":"true","KEY_ID":"x"}}`:     "",
+		`"a":{"command":"node","env":{"TOKEN_FILE":"/run/token","SSH_KEY":"~/.ssh/id_ed25519"}}`: "",
+		`"a":{"command":"node","env":{"PUBLIC_KEY":"abc","TOKENIZER":"gpt2"}}`:                   "",
+		`"a":{"command":"node","args":["--api-key","abc123"]}`:                                   literal,
+		`"a":{"command":"node","args":["--api-key=${KEY}"]}`:                                     "",
+		`"a":{"command":"node","args":["--header","Authorization: Bearer abc123"]}`:              literal,
+		`"a":{"command":"docker","args":["run","-e","DB_PASSWORD=hunter2","img"]}`:               literal,
+		`"a":{"command":"docker","args":["run","-e","DB_PASSWORD","img"]}`:                       "",
+		`"a":{"command":"node","args":["postgres://app:hunter2@db/x"]}`:                          literal,
+		`"a":{"command":"node","args":["postgres://localhost/x","https://e.org"]}`:               "",
+	} {
+		if got := localIDs(t, server)["a"]; got != want {
+			t.Errorf("%s: %q, want %q", server, got, want)
+		}
+	}
+}
+
+func TestLocalLaunchers(t *testing.T) {
+	const unpinned, shell, privileged = "UNPINNED-PACKAGE", "SHELL-LAUNCH", "PRIVILEGED-CONTAINER"
+	for server, want := range map[string]string{
+		`"a":{"command":"npx","args":["-y","pkg"]}`:                                                                 unpinned,
+		`"a":{"command":"npx","args":["-y","pkg@latest"]}`:                                                          unpinned,
+		`"a":{"command":"npx","args":["--package=@o/pkg@1.2.3","bin"]}`:                                             "",
+		`"a":{"command":"npx","args":["-p","pkg","bin@1.2.3"]}`:                                                     unpinned,
+		`"a":{"command":"npx.cmd","args":["pkg@1.2.3"]}`:                                                            "",
+		`"a":{"command":"pnpm","args":["dlx","pkg"]}`:                                                               unpinned,
+		`"a":{"command":"pnpm","args":["start"]}`:                                                                   "",
+		`"a":{"command":"uvx","args":["--python","3.12","pkg==1.0"]}`:                                               "",
+		`"a":{"command":"uvx","args":["pkg@1.2.3"]}`:                                                                "",
+		`"a":{"command":"uvx","args":["--from","git+https://e.org/r","bin"]}`:                                       unpinned,
+		`"a":{"command":"uv","args":["tool","run","pkg"]}`:                                                          unpinned,
+		`"a":{"command":"uv","args":["run","server.py"]}`:                                                           "",
+		`"a":{"command":"pipx","args":["run","pkg==2.1"]}`:                                                          "",
+		`"a":{"command":"npx","args":["./local-server"]}`:                                                           "",
+		`"a":{"command":"cmd","args":["/c","npx","-y","pkg@1.2.3"]}`:                                                "",
+		`"a":{"command":"cmd","args":["/c","npx","-y","pkg"]}`:                                                      unpinned,
+		`"a":{"command":"cmd","args":["/c","npx","pkg@1.2.3","&","calc"]}`:                                          shell,
+		`"a":{"command":"bash","args":["-c","x"]}`:                                                                  shell,
+		`"a":{"command":"docker","args":["run","--privileged","img"]}`:                                              privileged,
+		`"a":{"command":"docker","args":["run","-v","/:/host","img"]}`:                                              privileged,
+		`"a":{"command":"podman","args":["run","--pid=host","img"]}`:                                                privileged,
+		`"a":{"command":"docker","args":["run","--cap-add","SYS_ADMIN","img"]}`:                                     privileged,
+		`"a":{"command":"docker","args":["run","--mount","type=bind,source=/var/run/docker.sock,target=/s","img"]}`: privileged,
+		`"a":{"command":"docker","args":["run","--rm","-i","-v","/srv/data:/data","img"]}`:                          "",
+	} {
+		if got := localIDs(t, server)["a"]; got != want {
+			t.Errorf("%s: %q, want %q", server, got, want)
+		}
+	}
+}
+
+func TestLocalClientFormats(t *testing.T) {
+	for name, body := range map[string]string{
+		"jsonc":       "{\n// note \"x\"\n\"servers\":{\"s\":{\"url\":\"https://e.org/a\",/* c */},},\n}",
+		"gemini":      `{"mcpServers":{"s":{"httpUrl":"https://e.org/a"}}}`,
+		"windsurf":    `{"mcpServers":{"s":{"serverUrl":"https://e.org/a"}}}`,
+		"claude code": `{"numStartups":1,"projects":{"/w/app":{"mcpServers":{"s":{"url":"https://e.org/a"}}},"/w/none":{}}}`,
+	} {
+		inv, e := ParseLocal(writeConfig(t, body))
+		if e != nil || len(inv.Servers) != 1 || inv.Servers[0].URL != "https://e.org/a" {
+			t.Errorf("%s: %+v %v", name, inv, e)
+		}
+		if name == "claude code" && inv.Servers[0].Name != "app/s" {
+			t.Errorf("project server name %q", inv.Servers[0].Name)
+		}
+	}
+	if _, e := ParseLocal(writeConfig(t, `{"theme":"dark","projects":{"/w":{}}}`)); !errors.Is(e, ErrNoServers) {
+		t.Errorf("settings without servers: %v", e)
+	}
+	ids := localIDs(t, `"lo":{"url":"http://localhost:3000/mcp"},"far":{"url":"http://e.org/mcp"}`)
+	if ids["lo"] != "" || ids["far"] != "INSECURE-HTTP" {
+		t.Errorf("plain HTTP: %v", ids)
 	}
 }

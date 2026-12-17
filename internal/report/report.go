@@ -136,6 +136,10 @@ func writeText(b *strings.Builder, r model.Result) {
 		fmt.Fprintf(b, "  [%s] %s: %s%s\n    %s\n    Remediation: %s\n", f.Severity, f.ID, f.Title, subject, f.Evidence, f.Remediation)
 	}
 	v := r.Inventory
+	if r.Protocol == "local-mcp" {
+		writeLocalServers(b, r)
+		return
+	}
 	fmt.Fprintf(b, "  Inventory: %d tools, %d resources, %d templates, %d prompts, %d skills, %d operations\n", len(v.Tools), len(v.Resources), len(v.Templates), len(v.Prompts), len(v.Skills), len(v.Operations))
 	for _, item := range v.Tools {
 		hints := ""
@@ -163,6 +167,25 @@ func writeText(b *strings.Builder, r model.Result) {
 	if r.Instructions != "" {
 		fmt.Fprintf(b, "  Server instructions: %s\n", r.Instructions)
 	}
+	writeCoverage(b, r)
+}
+
+func writeLocalServers(b *strings.Builder, r model.Result) {
+	var servers []struct{ Name, URL, Command, Transport string }
+	data, err := json.Marshal(r.Metadata["servers"])
+	if err == nil {
+		err = json.Unmarshal(data, &servers)
+	}
+	if err == nil {
+		fmt.Fprintf(b, "  Servers: %d\n", len(servers))
+		for _, s := range servers {
+			fmt.Fprintf(b, "    %s [%s]: %s\n", s.Name, s.Transport, strings.TrimSpace(s.Command+" "+s.URL))
+		}
+	}
+	writeCoverage(b, r)
+}
+
+func writeCoverage(b *strings.Builder, r model.Result) {
 	for _, c := range r.Checks {
 		fmt.Fprintf(b, "  Check %s: %s: %s\n", c.ID, c.Status, c.Detail)
 	}

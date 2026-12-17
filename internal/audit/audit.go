@@ -57,6 +57,23 @@ var catalog = []Rule{
 	{"A2A-SECURITY-UNDECLARED", "A2A card has no declared security requirement", "low", "a2a"},
 	{"OPENAPI-OPERATIONS", "OpenAPI operation metadata available", "info", "openapi"},
 	{"OPENAPI-SECURITY-OPTIONAL", "OpenAPI operations permit unspecified authentication", "low", "openapi"},
+	{"LOCAL-PLAINTEXT-CREDENTIALS", "Plaintext credentials in client configuration", "high", "local-configuration"},
+	{"LOCAL-PRIVILEGED-CONTAINER", "Container launched with host-level access", "high", "local-configuration"},
+	{"LOCAL-READABLE-CREDENTIALS", "Credentials readable by other users", "medium", "local-configuration"},
+	{"LOCAL-INSECURE-HTTP", "Unencrypted remote transport", "medium", "local-configuration"},
+	{"LOCAL-SHELL-LAUNCH", "Server started through a command shell", "medium", "local-configuration"},
+	{"LOCAL-UNPINNED-PACKAGE", "Unpinned package execution", "medium", "local-configuration"},
+	{"LOCAL-BROAD-BIND", "Broad network bind", "medium", "local-configuration"},
+}
+
+// Lookup returns the catalog entry for id.
+func Lookup(id string) (Rule, bool) {
+	for _, rule := range catalog {
+		if rule.ID == id {
+			return rule, true
+		}
+	}
+	return Rule{}, false
 }
 
 // Rules returns an independent sorted copy of the available rule catalog.

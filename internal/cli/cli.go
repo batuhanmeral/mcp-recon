@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -334,33 +335,97 @@ func configCommand(args []string, out, errOut io.Writer) int {
 }
 func localCommand(args []string, out, errOut io.Writer) int {
 	f := flags("local")
-	var path, output string
-	format := "text"
-	threshold := "none"
-	f.StringVar(&path, "file", "", "client config")
+	var files stringList
+	var output string
+	all := false
+	format, threshold := "text", "none"
+	f.Var(&files, "file", "client config")
+	f.BoolVar(&all, "all", false, "known client configs")
 	f.StringVar(&output, "output", "", "report file")
 	f.StringVar(&format, "format", format, "report format")
 	f.StringVar(&threshold, "fail-on", threshold, "severity threshold")
-	if f.Parse(args) != nil || f.NArg() != 0 || path == "" {
-		return fail(errOut, errors.New("local requires --file FILE and valid report options"))
+	if f.Parse(args) != nil || f.NArg() != 0 || all == (len(files) > 0) {
+		return fail(errOut, errors.New("local requires either --file FILE or --all, and valid report options"))
 	}
 	if !validSeverity(threshold) || !validFormat(format) {
 		return fail(errOut, errors.New("unsupported severity or report format"))
 	}
+	if !all {
+		results := []model.Result{}
+		for _, path := range files {
+			r, e := localResult(path)
+			if e != nil {
+				return fail(errOut, e)
+			}
+			results = append(results, r)
+		}
+		return finish(results, output, format, threshold, out, errOut)
+	}
+	results := []model.Result{}
+	seen := []os.FileInfo{}
+	for _, path := range config.KnownLocalPaths() {
+		st, e := os.Stat(path)
+		if errors.Is(e, os.ErrNotExist) || e == nil && sameFile(seen, st) {
+			continue // Absent, or the working directory is the home directory.
+		}
+		r, e := localResult(path)
+		if errors.Is(e, config.ErrNoServers) {
+			continue
+		}
+		if e != nil {
+			// One broken file must not hide the others, nor pass as clean.
+			r.Status, r.Errors = "incomplete", []string{e.Error()}
+			r.Checks = []model.Check{{ID: "local-config", Status: "error", Detail: e.Error()}}
+		}
+		if st != nil {
+			seen = append(seen, st)
+		}
+		results = append(results, r)
+	}
+	if len(results) == 0 {
+		return fail(errOut, errors.New("no known client configuration defines MCP servers; name one with --file"))
+	}
+	return finish(results, output, format, threshold, out, errOut)
+}
+func sameFile(seen []os.FileInfo, st os.FileInfo) bool {
+	for _, v := range seen {
+		if os.SameFile(v, st) {
+			return true
+		}
+	}
+	return false
+}
+func finish(results []model.Result, output, format, threshold string, out, errOut io.Writer) int {
+	if e := render(out, output, format, results); e != nil {
+		return fail(errOut, e)
+	}
+	return exitCode(results, threshold)
+}
+func localResult(path string) (model.Result, error) {
 	start := time.Now()
+	label := path
+	if home, e := os.UserHomeDir(); e == nil && home != "" {
+		if rest, ok := strings.CutPrefix(path, home+string(os.PathSeparator)); ok {
+			label = "~/" + rest // Reports are shared; keep the account name out.
+		}
+	}
+	r := model.Result{SchemaVersion: report.SchemaVersion, Target: "local:" + filepath.ToSlash(label), Protocol: "local-mcp", Offline: true, StartedAt: start.UTC()}
 	inventory, e := config.ParseLocal(path)
 	if e != nil {
-		return fail(errOut, e)
+		r.Findings, r.Risk = []model.Finding{}, model.Risk{Level: "not-assessed", Counts: map[string]int{}}
+		return r, e
 	}
-	r := model.Result{SchemaVersion: "1.0", Target: "local-client-config", Protocol: "local-mcp", Confirmed: true, Status: "complete", StartedAt: start.UTC(), DurationMS: time.Since(start).Milliseconds(), Metadata: map[string]any{"servers": inventory.Servers}, Findings: inventory.Findings, Checks: []model.Check{{ID: "local-config", Status: "passed", Detail: "Explicit file inspected passively; no processes launched or remote targets contacted."}, {ID: "runtime", Status: "skipped", Detail: "Runtime behavior was not tested."}}}
+	r.Confirmed, r.Status = true, "complete"
+	r.Metadata = map[string]any{"servers": inventory.Servers}
+	r.Findings = inventory.Findings
 	r.Risk = audit.Summarize(r.Findings)
+	status := "passed"
 	if len(r.Findings) > 0 {
-		r.Checks[0].Status = "finding"
+		status = "finding"
 	}
-	if e = render(out, output, format, []model.Result{r}); e != nil {
-		return fail(errOut, e)
-	}
-	return exitCode([]model.Result{r}, threshold)
+	r.Checks = []model.Check{{ID: "local-config", Status: status, Detail: "File inspected passively; no processes launched or remote targets contacted."}, {ID: "runtime", Status: "skipped", Detail: "Runtime behavior was not tested."}}
+	r.DurationMS = time.Since(start).Milliseconds()
+	return r, nil
 }
 func inspectCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
 	f := flags("inspect")
@@ -388,11 +453,7 @@ func inspectCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
 		budget -= int64(len(document))
 		documents = append(documents, document)
 	}
-	results := []model.Result{scanner.Inspect(name, documents)}
-	if e := render(out, output, format, results); e != nil {
-		return fail(errOut, e)
-	}
-	return exitCode(results, threshold)
+	return finish([]model.Result{scanner.Inspect(name, documents)}, output, format, threshold, out, errOut)
 }
 
 const maxInspectBytes = 32 << 20

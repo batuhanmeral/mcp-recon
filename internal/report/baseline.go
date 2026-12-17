@@ -189,6 +189,19 @@ func indexInventory(results []model.Result) (map[identity]string, error) {
 				return nil, err
 			}
 		}
+		if r.Protocol == "local-mcp" {
+			var servers []map[string]any
+			data, err := json.Marshal(r.Metadata["servers"])
+			if err != nil || json.Unmarshal(data, &servers) != nil {
+				return nil, errors.New("invalid local server inventory in baseline")
+			}
+			for _, v := range servers {
+				name, _ := v["name"].(string)
+				if err := add("local_server", name, v); err != nil {
+					return nil, err
+				}
+			}
+		}
 		for _, v := range r.Inventory.Tools {
 			v.CapabilityHints = nil // Derived from fields that are compared already.
 			if err := add("tool", v.Name, v); err != nil {

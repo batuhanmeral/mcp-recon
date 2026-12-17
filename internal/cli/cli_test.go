@@ -238,3 +238,72 @@ func TestInspectSavedListing(t *testing.T) {
 		t.Errorf("broken input exit %d", code)
 	}
 }
+
+func TestLocalAll(t *testing.T) {
+	home, work := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("AppData", filepath.Join(home, "AppData"))
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(previous) })
+	if code, _, err := run(t, "local", "--all"); code != 2 || !strings.Contains(err, "no known client") {
+		t.Fatalf("nothing found must not look clean: %d %s", code, err)
+	}
+	write := func(path, body string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(home, ".cursor", "mcp.json"), `{"mcpServers":{"home-server":{"command":"npx","args":["pkg"]}}}`)
+	write(filepath.Join(home, ".gemini", "settings.json"), `{"theme":"dark"}`)
+	write(filepath.Join(work, ".mcp.json"), `{"mcpServers":{"project-server":{"command":"node"}}}`)
+	code, out, stderr := run(t, "local", "--all", "--fail-on", "medium")
+	if code != 1 || stderr != "" {
+		t.Fatalf("%d %s %s", code, out, stderr)
+	}
+	for _, want := range []string{"local:~/.cursor/mcp.json [complete]", "local:.mcp.json [complete]", "home-server [stdio]: npx", "LOCAL-UNPINNED-PACKAGE"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in %s", want, out)
+		}
+	}
+	if strings.Contains(out, home) || strings.Contains(out, "gemini") {
+		t.Errorf("home path or serverless file reported: %s", out)
+	}
+	write(filepath.Join(work, ".vscode", "mcp.json"), `{"servers":`)
+	if code, out, _ := run(t, "local", "--all"); code != 3 || !strings.Contains(out, "local:.vscode/mcp.json [incomplete]") || !strings.Contains(out, "home-server") {
+		t.Fatalf("broken file: %d %s", code, out)
+	}
+	if code, _, _ := run(t, "local", "--all", "--file", "x"); code != 2 {
+		t.Fatal("--all with --file accepted")
+	}
+}
+
+func TestLocalDriftReportsNewServer(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mcp.json")
+	scan := func(body, name string) string {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		output := filepath.Join(dir, name)
+		if code, _, err := run(t, "local", "--file", path, "--format", "json", "--output", output); code != 0 {
+			t.Fatal(err)
+		}
+		return output
+	}
+	before := scan(`{"mcpServers":{"a":{"command":"node"}}}`, "a.json")
+	after := scan(`{"mcpServers":{"a":{"command":"node"},"b":{"command":"node"}}}`, "b.json")
+	if code, out, err := run(t, "diff", "--before", before, "--after", after, "--fail-on-drift"); code != 1 || !strings.Contains(out, "local_server b") {
+		t.Fatalf("%d %s %s", code, out, err)
+	}
+}
