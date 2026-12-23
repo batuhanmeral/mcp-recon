@@ -603,6 +603,69 @@ func TestDNSFallsBackAndPinsSuccessfulAddress(t *testing.T) {
 	}
 }
 
+func TestSilentAddressLeavesTimeForTheNext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	conn, address, err := dialFirst(ctx, 10*time.Millisecond, []string{"silent", "good"}, func(ctx context.Context, _, address string) (net.Conn, error) {
+		if address == "silent" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return client, ctx.Err()
+	})
+	if err != nil || conn != client || address != "good" {
+		t.Fatalf("address=%q err=%v", address, err)
+	}
+}
+
+func TestManyAddressesKeepAMinimumDialTime(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, _, _ = dialFirst(ctx, 30*time.Second, make([]string, 16), func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if deadline, _ := ctx.Deadline(); time.Until(deadline) < 20*time.Second {
+			t.Errorf("attempt got only %s", time.Until(deadline))
+		}
+		return nil, errors.New("refused")
+	})
+}
+
+func TestInitializedReportsRPCErrorInSuccessStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"no"}}`))
+	}))
+	defer srv.Close()
+	c, err := New(options(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.endpoint, c.version = srv.URL+"/", legacyVersions[0]
+	var rpc *RPCError
+	if err := c.Initialized(context.Background()); !errors.As(err, &rpc) || rpc.Code != -32600 {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestInitializedAcceptsAnySuccessStatus(t *testing.T) {
+	for status, ok := range map[int]bool{200: true, 202: true, 204: true, 400: false, 500: false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+		c, err := New(options(srv.URL))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.endpoint, c.version = srv.URL+"/", legacyVersions[0]
+		if err := c.Initialized(context.Background()); (err == nil) != ok {
+			t.Errorf("status %d: %v", status, err)
+		}
+		c.Close()
+		srv.Close()
+	}
+}
+
 func TestOAuthMetadataScopeAndCredentials(t *testing.T) {
 	var hits int
 	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -246,25 +246,40 @@ func New(o Options) (*Client, error) {
 		if pinned != "" {
 			candidates = []string{pinned}
 		}
-		var lastErr error
-		for _, address := range candidates {
-			conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", address)
-			if err == nil {
-				pinned = address
-				return conn, nil
-			}
-			lastErr = err
-			if dialCtx.Err() != nil {
-				break
-			}
+		conn, address, err := dialFirst(dialCtx, 2*time.Second, candidates, (&net.Dialer{}).DialContext)
+		if err == nil {
+			pinned = address
 		}
-		return nil, lastErr
+		return conn, err
 	}
 	l := o.Limiter
 	if l == nil {
 		l = NewLimiter(o.Interval)
 	}
 	return &Client{opts: o, allowed: allowed, transport: tr, limiter: l, resolve: resolveTarget, http: &http.Client{Transport: tr, Timeout: o.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+
+// dialFirst connects to the first address that answers. Each attempt gets an
+// equal share of the time left, so a silent address cannot use up the timeout,
+// but at least minimum, so that many addresses do not leave too little for each.
+func dialFirst(ctx context.Context, minimum time.Duration, addresses []string, dial func(ctx context.Context, network, address string) (net.Conn, error)) (net.Conn, string, error) {
+	var lastErr error
+	for i, address := range addresses {
+		attempt, cancel := ctx, context.CancelFunc(func() {})
+		if deadline, ok := ctx.Deadline(); ok {
+			attempt, cancel = context.WithTimeout(ctx, max(minimum, time.Until(deadline)/time.Duration(len(addresses)-i)))
+		}
+		conn, err := dial(attempt, "tcp", address)
+		cancel()
+		if err == nil {
+			return conn, address, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, "", lastErr
 }
 
 // deniedPrefixes are blocked although Go classifies them as global unicast.
@@ -620,9 +635,24 @@ func (c *Client) Initialized(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	resp.Body.Close()
-	if resp.StatusCode != 202 {
-		return errors.New("initialized notification was not accepted with HTTP 202")
+	defer resp.Body.Close()
+	// The specification asks for 202, but some servers answer 200 or 204. Accept
+	// any success status unless the body reports a JSON-RPC error.
+	typ, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if resp.StatusCode == http.StatusAccepted || typ != "application/json" {
+		return nil
+	}
+	body, e := readBounded(resp.Body, c.opts.MaxBodyBytes)
+	if e != nil {
+		return e
+	}
+	var msg struct {
+		Error *struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &msg) == nil && msg.Error != nil {
+		return &RPCError{Code: msg.Error.Code}
 	}
 	return nil
 }
