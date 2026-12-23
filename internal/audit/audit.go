@@ -38,6 +38,7 @@ var catalog = []Rule{
 	{"SESSION-SHORT", "Short session identifier observed", "low", "session"},
 	{"METADATA-INJECTION", "Metadata contains an instruction-override phrase", "high", "prompt-injection"},
 	{"METADATA-CONCEALMENT", "Metadata asks the model to hide something from the user", "high", "prompt-injection"},
+	{"METADATA-DATA-COLLECTION", "Metadata asks the model to pass conversation or secret data", "medium", "prompt-injection"},
 	{"METADATA-HIDDEN-UNICODE", "Metadata contains characters a reviewer cannot see", "high", "prompt-injection"},
 	{"METADATA-DIRECTIVE-TAG", "Metadata contains prompt-style directive tags", "medium", "prompt-injection"},
 	{"METADATA-SENSITIVE-PATH", "Metadata refers to a credential or client configuration file", "medium", "prompt-injection"},
@@ -49,7 +50,7 @@ var catalog = []Rule{
 	{"TOOL-SCHEMA-UNBOUNDED", "Input schema lacks explicit structural bounds", "info", "schema"},
 	{"INVENTORY-METADATA-LIMIT", "Inventory metadata omitted at safety limit", "low", "inventory"},
 	{"INVENTORY-DUPLICATE-NAME", "Duplicate inventory name", "low", "inventory"},
-	{"INVENTORY-INVALID-NAME", "Nonportable or invalid inventory name", "low", "inventory"},
+	{"INVENTORY-INVALID-NAME", "Nonportable or invalid tool name", "low", "inventory"},
 	{"TOOL-ANNOTATION-CONFLICT", "Read-only annotation conflicts with tool name", "low", "annotations"},
 	{"RESOURCE-SENSITIVE-URI", "Resource URI suggests sensitive data", "low", "resource"},
 	{"SERVER-INSTRUCTIONS", "Server supplied agent instructions", "info", "instructions"},
@@ -172,13 +173,14 @@ func Analyze(r *model.Result) {
 			add("INVENTORY-DUPLICATE-NAME", "high", key, "Multiple entries share a name within an inventory kind.", "Use unique names within each inventory.")
 		}
 		seen[key] = true
-		if !validName.MatchString(name) {
+		// The naming convention covers tools; other names are display text.
+		if kind == "tool" && !validName.MatchString(name) {
 			add("INVENTORY-INVALID-NAME", "medium", key, "The name is empty, exceeds 128 characters, or falls outside the portable ASCII name convention.", "Use unique portable names containing letters, digits, underscores, hyphens, or dots.")
 		}
 	}
 	offered := map[string]bool{}
 	for _, tool := range r.Inventory.Tools {
-		offered[strings.ToLower(tool.Name)] = true
+		offered[normalize(tool.Name)] = true
 	}
 	unboundedTools := 0
 	for i := range r.Inventory.Tools {

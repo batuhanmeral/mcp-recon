@@ -109,6 +109,8 @@ func TestCapabilityHints(t *testing.T) {
 		{"execute_python", "", "shell"},
 		{"executeCommands", "", "shell"},
 		{"sandbox", "Execute Python code in a container", "shell"},
+		{"start_process", "", "shell"},
+		{"start_process_instance", "", ""},
 		{"execute_sql", "", "sql"},
 		{"read_file", "", "filesystem"},
 		{"deleteRecord", "", "write"},
@@ -152,6 +154,12 @@ func TestSchemasNamesAnnotationsAndResourceHints(t *testing.T) {
 		if !has(&r, id) {
 			t.Errorf("missing %s", id)
 		}
+	}
+	r = toolResult(safeTool())
+	r.Inventory.Resources = []model.Resource{{Name: "Quarterly report", URI: "file:///report"}}
+	Analyze(&r)
+	if has(&r, "INVENTORY-INVALID-NAME") {
+		t.Error("a resource name is display text, not an identifier")
 	}
 }
 

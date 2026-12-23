@@ -19,7 +19,7 @@ var capabilityRules = []struct {
 	hint              string
 	name, description *regexp.Regexp
 }{
-	{"shell", regexp.MustCompile(`\b(shell|bash|powershell|exec|subprocess|terminal|(?:run|execute|exec|eval) (?:commands?|scripts?|cmd|code|programs?|python|javascript|js|node))\b`),
+	{"shell", regexp.MustCompile(`\b(shell|bash|powershell|exec|subprocess|terminal|(?:run|execute|exec|eval) (?:commands?|scripts?|cmd|code|programs?|python|javascript|js|node))\b|^(?:start|spawn|launch|interact with) process$`),
 		regexp.MustCompile(`\b(?:execut|run)(?:e|es|s|ing|ning)? (?:\w+ ){0,2}(?:shell|bash|terminal|system|powershell) (?:commands?|scripts?)\b|\b(?:execut|run)(?:e|es|s)? (?:arbitrary |untrusted |python |javascript |js |typescript |ruby )(?:commands?|code|scripts?)\b`)},
 	{"dispatch", regexp.MustCompile(`\b(dispatch|dispatcher|(?:invoke|call|run|execute) tool|eval)\b`), nil},
 	{"sql", regexp.MustCompile(`\bsql\b|\b(?:run|execute|exec) quer(?:y|ies)\b`), nil},
@@ -65,13 +65,13 @@ func schemaNames(schema map[string]any) map[string]bool {
 		switch v := v.(type) {
 		case map[string]any:
 			for k, child := range v {
-				known[strings.ToLower(k)] = true
+				known[normalize(k)] = true
 				walk(child)
 			}
 		case []any:
 			for _, child := range v {
 				if name, ok := child.(string); ok {
-					known[strings.ToLower(name)] = true
+					known[normalize(name)] = true
 				}
 				walk(child)
 			}
