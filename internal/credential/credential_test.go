@@ -24,3 +24,12 @@ func TestTokenFormats(t *testing.T) {
 		t.Error("generic assignment missed")
 	}
 }
+
+// The cheap word tests must accept everything that the patterns accept.
+func TestMaskKeepsCaseInsensitiveFormats(t *testing.T) {
+	for _, secret := range []string{"AKIA" + strings.Repeat("E", 16), "a\u212aia" + strings.Repeat("e", 16), "GHP_" + strings.Repeat("A", 36), "\u017fk-" + strings.Repeat("d", 24)} {
+		if material.MatchString(secret) && strings.Contains(Mask(secret, "[x]"), secret) {
+			t.Errorf("not masked: %q", secret)
+		}
+	}
+}

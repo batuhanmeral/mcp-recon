@@ -29,61 +29,78 @@ var (
 // Redact removes terminal controls and common credentials from untrusted text.
 // Call RedactSecrets as well when credentials supplied by the caller are known.
 func Redact(text string) string {
-	text = terminalEscape.ReplaceAllString(text, "")
+	if strings.ContainsRune(text, '\x1b') {
+		text = terminalEscape.ReplaceAllString(text, "")
+	}
 	text = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return -1
 		}
 		return r
 	}, text)
-	text = urlPattern.ReplaceAllStringFunc(text, func(raw string) string {
-		// Hide RFC 6570 expressions while parsing URI structure. Choose a
-		// collision-free host-safe prefix and restore only surviving placeholders.
-		prefix := "mcprecontemplate"
-		for strings.Contains(strings.ToLower(raw), prefix) {
-			prefix += "x"
+	if strings.Contains(text, "://") {
+		text = urlPattern.ReplaceAllStringFunc(text, redactURL)
+	}
+	// Each pattern runs only on text that holds a word its matches need.
+	lower := credential.Fold(text)
+	if credential.ContainsAny(lower, "authorization", "cookie", "x-api-key", "mcp-session-id") {
+		text = credentialHeader.ReplaceAllString(text, "[REDACTED_HEADER]")
+	}
+	if credential.ContainsAny(lower, "bearer", "basic") {
+		text = bearer.ReplaceAllString(text, "Bearer "+hidden)
+	}
+	if credential.ContainsAny(lower, "key", "token", "secret", "passw", "credential", "session") {
+		text = assignment.ReplaceAllString(text, "${1}"+hidden)
+	}
+	if credential.ContainsAny(text, "gh", "glpat-", "xox", "sk-", "AKIA", "eyJ") {
+		text = credentialToken.ReplaceAllString(text, hidden)
+	}
+	return credential.Mask(text, hidden)
+}
+
+func redactURL(raw string) string {
+	// Hide RFC 6570 expressions while parsing URI structure. Choose a
+	// collision-free host-safe prefix and restore only surviving placeholders.
+	prefix := "mcprecontemplate"
+	for strings.Contains(strings.ToLower(raw), prefix) {
+		prefix += "x"
+	}
+	expressions := []string{}
+	invalid := false
+	protected := templateExpression.ReplaceAllStringFunc(raw, func(expr string) string {
+		if !validTemplateExpression.MatchString(expr) {
+			invalid = true
 		}
-		expressions := []string{}
-		invalid := false
-		protected := templateExpression.ReplaceAllStringFunc(raw, func(expr string) string {
-			if !validTemplateExpression.MatchString(expr) {
-				invalid = true
-			}
-			token := fmt.Sprintf("%s%d", prefix, len(expressions))
-			expressions = append(expressions, expr)
-			return token
-		})
-		if invalid || strings.ContainsAny(protected, "{}") {
-			return "[REDACTED_URL]"
-		}
-		u, err := url.Parse(protected)
-		if err != nil {
-			return "[REDACTED_URL]"
-		}
-		u.User = nil
-		u.Fragment = ""
-		u.RawFragment = ""
-		query, err := url.ParseQuery(u.RawQuery)
-		if err != nil {
-			u.RawQuery = ""
-		} else {
-			for key := range query {
-				if sensitiveKey(key) {
-					query[key] = []string{hidden}
-				}
-			}
-			u.RawQuery = query.Encode()
-		}
-		result := u.String()
-		for i := len(expressions) - 1; i >= 0; i-- {
-			result = strings.ReplaceAll(result, fmt.Sprintf("%s%d", prefix, i), expressions[i])
-		}
-		return result
+		token := fmt.Sprintf("%s%d", prefix, len(expressions))
+		expressions = append(expressions, expr)
+		return token
 	})
-	text = credentialHeader.ReplaceAllString(text, "[REDACTED_HEADER]")
-	text = bearer.ReplaceAllString(text, "Bearer "+hidden)
-	text = assignment.ReplaceAllString(text, "${1}"+hidden)
-	return credential.Mask(credentialToken.ReplaceAllString(text, hidden), hidden)
+	if invalid || strings.ContainsAny(protected, "{}") {
+		return "[REDACTED_URL]"
+	}
+	u, err := url.Parse(protected)
+	if err != nil {
+		return "[REDACTED_URL]"
+	}
+	u.User = nil
+	u.Fragment = ""
+	u.RawFragment = ""
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		u.RawQuery = ""
+	} else {
+		for key := range query {
+			if sensitiveKey(key) {
+				query[key] = []string{hidden}
+			}
+		}
+		u.RawQuery = query.Encode()
+	}
+	result := u.String()
+	for i := len(expressions) - 1; i >= 0; i-- {
+		result = strings.ReplaceAll(result, fmt.Sprintf("%s%d", prefix, i), expressions[i])
+	}
+	return result
 }
 
 func sensitiveKey(key string) bool {
