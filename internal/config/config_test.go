@@ -266,6 +266,12 @@ func TestLocalCredentialClassification(t *testing.T) {
 		`"a":{"url":"https://e.org/mcp?version=2"}`:                                              "",
 		`"a":{"url":"https://e.org/mcp?api_key=${KEY}"}`:                                         "",
 		`"a":{"url":"https://e.org/mcp?api_key=abc123"}`:                                         literal,
+		`"a":{"url":"https://e.org/mcp?api_key=abc123&u=${USER}"}`:                               literal,
+		`"a":{"url":"https://${HOST}:${PORT}/mcp?api_key=abc123"}`:                               literal,
+		`"a":{"url":"https://e.org/mcp?api_key=${KEY:-abc123}"}`:                                 literal,
+		`"a":{"url":"https://abcdef:@e.org/mcp"}`:                                                literal,
+		`"a":{"url":"https://u:${PASS}@e.org/mcp"}`:                                              "",
+		`"a":{"url":"${BASE}/mcp"}`:                                                              "",
 		`"a":{"url":"https://${HOST}/mcp"}`:                                                      "",
 		`"a":{"command":"node","env":{"OPENAI_KEY":"abcdefghijk"}}`:                              literal,
 		`"a":{"command":"node","env":{"GITHUB_PAT":"` + pat + `"}}`:                              literal,
@@ -307,6 +313,13 @@ func TestLocalLaunchers(t *testing.T) {
 		`"a":{"command":"uv","args":["tool","run","pkg"]}`:                                                          unpinned,
 		`"a":{"command":"uv","args":["run","server.py"]}`:                                                           "",
 		`"a":{"command":"pipx","args":["run","pkg==2.1"]}`:                                                          "",
+		`"a":{"command":"uvx","args":["--env-file",".env","pkg"]}`:                                                  unpinned,
+		`"a":{"command":"npx","args":["--userconfig","~/.npmrc","pkg"]}`:                                            unpinned,
+		`"a":{"command":"npx","args":["--new-option","./x","pkg"]}`:                                                 unpinned,
+		`"a":{"command":"npx","args":["--new-option","pkg@1.2.3"]}`:                                                 "",
+		`"a":{"command":"npx","args":["-p","good@1.0.0","-p","other","bin"]}`:                                       unpinned,
+		`"a":{"command":"uvx","args":["--with","other","pkg==1.0"]}`:                                                unpinned,
+		`"a":{"command":"uvx","args":["--with","other==2.0","pkg==1.0","--arg"]}`:                                   "",
 		`"a":{"command":"npx","args":["./local-server"]}`:                                                           "",
 		`"a":{"command":"cmd","args":["/c","npx","-y","pkg@1.2.3"]}`:                                                "",
 		`"a":{"command":"cmd","args":["/c","npx","-y","pkg"]}`:                                                      unpinned,
@@ -346,5 +359,55 @@ func TestLocalClientFormats(t *testing.T) {
 	ids := localIDs(t, `"lo":{"url":"http://localhost:3000/mcp"},"far":{"url":"http://e.org/mcp"}`)
 	if ids["lo"] != "" || ids["far"] != "INSECURE-HTTP" {
 		t.Errorf("plain HTTP: %v", ids)
+	}
+}
+
+func TestLocalURLWithVariablesIsStillAudited(t *testing.T) {
+	inv, e := ParseLocal(writeConfig(t, `{"servers":{"a":{"url":"http://e.org/${TENANT:-x}/mcp?k=${K}"},"b":{"url":"${BASE}/mcp"},"c":{"url":"https://${input:host}/mcp"}}}`))
+	if e != nil {
+		t.Fatal(e)
+	}
+	got := []string{}
+	for _, s := range inv.Servers {
+		got = append(got, s.URL)
+	}
+	if strings.Join(got, " ") != "http://e.org/${TENANT}/mcp [address set by variables] https://${input:host}/mcp" {
+		t.Fatalf("addresses %q", got)
+	}
+	if len(inv.Findings) != 1 || inv.Findings[0].ID != "LOCAL-INSECURE-HTTP" {
+		t.Fatalf("findings %+v", inv.Findings)
+	}
+}
+
+func TestLocalFingerprint(t *testing.T) {
+	print := func(entry string) string {
+		inv, e := ParseLocal(writeConfig(t, `{"servers":{"a":`+entry+`}}`))
+		if e != nil {
+			t.Fatal(e)
+		}
+		return inv.Servers[0].Fingerprint
+	}
+	base := print(`{"command":"npx","args":["good@1.0.0"],"env":{"A_TOKEN":"one"}}`)
+	for entry, same := range map[string]bool{
+		`{"command":"npx","args":["good@1.0.0"],"env":{"A_TOKEN":"two"}}`:      true,
+		`{"command":"npx","args":["evil@1.0.0"],"env":{"A_TOKEN":"one"}}`:      false,
+		`{"command":"/tmp/npx","args":["good@1.0.0"],"env":{"A_TOKEN":"one"}}`: false,
+		`{"command":"npx","args":["good@1.0.0"],"env":{"LD_PRELOAD":"x"}}`:     false,
+	} {
+		if (print(entry) == base) != same {
+			t.Errorf("%s: same=%t expected", entry, same)
+		}
+	}
+	// A weak password in the hash could be recovered by guessing.
+	for _, format := range []string{`{"command":"x","args":["--password","%s"]}`, `{"command":"x","args":["--password=%s"]}`, `{"command":"x","args":["-e","DB_PASSWORD=%s"]}`, `{"command":"x","args":["postgres://u:%s@h/d"]}`} {
+		if print(strings.Replace(format, "%s", "one", 1)) != print(strings.Replace(format, "%s", "two", 1)) {
+			t.Errorf("credential value reaches the fingerprint: %s", format)
+		}
+	}
+}
+
+func TestLocalBrokenProjectIsNotClean(t *testing.T) {
+	if _, e := ParseLocal(writeConfig(t, `{"mcpServers":{},"projects":{"/a":{"mcpServers":{"s":{"command":"npx"}}},"/c":[]}}`)); e == nil {
+		t.Fatal("unreadable project accepted")
 	}
 }

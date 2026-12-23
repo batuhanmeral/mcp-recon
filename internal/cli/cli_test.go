@@ -296,14 +296,15 @@ func TestLocalDriftReportsNewServer(t *testing.T) {
 			t.Fatal(err)
 		}
 		output := filepath.Join(dir, name)
-		if code, _, err := run(t, "local", "--file", path, "--format", "json", "--output", output); code != 0 {
+		if code, _, err := run(t, "local", "--file", path, "--name", "client", "--format", "json", "--output", output); code != 0 {
 			t.Fatal(err)
 		}
 		return output
 	}
 	before := scan(`{"mcpServers":{"a":{"command":"node"}}}`, "a.json")
-	after := scan(`{"mcpServers":{"a":{"command":"node"},"b":{"command":"node"}}}`, "b.json")
-	if code, out, err := run(t, "diff", "--before", before, "--after", after, "--fail-on-drift"); code != 1 || !strings.Contains(out, "local_server b") {
+	path = filepath.Join(dir, "moved.json")
+	after := scan(`{"mcpServers":{"a":{"command":"node","args":["other.js"]},"b":{"command":"node"}}}`, "b.json")
+	if code, out, err := run(t, "diff", "--before", before, "--after", after, "--fail-on-drift"); code != 1 || !strings.Contains(out, "+ local:client local_server b") || !strings.Contains(out, "local_server a (fingerprint)") {
 		t.Fatalf("%d %s %s", code, out, err)
 	}
 }

@@ -95,7 +95,9 @@ func Compare(before, after []model.Result) (Diff, error) {
 		targets[r.Target] = true
 	}
 	for _, r := range before {
-		if !targets[r.Target] {
+		// A client configuration that no longer exists is a removal: the local
+		// audit lists files and cannot confuse an outage with an absence.
+		if !targets[r.Target] && r.Protocol != "local-mcp" {
 			return diff, errors.New("current scan is missing a baseline target")
 		}
 	}
@@ -190,6 +192,9 @@ func indexInventory(results []model.Result) (map[identity]string, error) {
 			}
 		}
 		if r.Protocol == "local-mcp" {
+			if err := add("local_config", "file", r.Status); err != nil {
+				return nil, err
+			}
 			var servers []map[string]any
 			data, err := json.Marshal(r.Metadata["servers"])
 			if err != nil || json.Unmarshal(data, &servers) != nil {

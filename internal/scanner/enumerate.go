@@ -49,6 +49,7 @@ func enumerate(ctx context.Context, client *transport.Client, cfg config.Config,
 func enumerateList(ctx context.Context, client *transport.Client, cfg config.Config, r *model.Result, method, key string, remaining *int, remainingBytes *int64) error {
 	cursor := ""
 	seen := map[string]bool{}
+	var omitted error
 	for page := 0; page < cfg.MaxPages; page++ {
 		body, err := client.List(ctx, method, cursor)
 		observation(r, client.Last)
@@ -63,7 +64,9 @@ func enumerateList(ctx context.Context, client *transport.Client, cfg config.Con
 		if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			return errors.New("inventory collection is missing or null")
 		}
-		if err := appendItems(r, method, raw, remaining, remainingBytes); err != nil {
+		if err := appendItems(r, method, raw, remaining, remainingBytes); errors.Is(err, errMetadataTree) {
+			omitted = err
+		} else if err != nil {
 			return err
 		}
 		next := ""
@@ -73,7 +76,7 @@ func enumerateList(ctx context.Context, client *transport.Client, cfg config.Con
 			}
 		}
 		if next == "" {
-			return nil
+			return omitted
 		}
 		if len(next) > 4096 {
 			return errors.New("pagination cursor exceeds limit")
@@ -91,7 +94,9 @@ func enumerateList(ctx context.Context, client *transport.Client, cfg config.Con
 }
 
 // appendItems retains the entries of one JSON array within the shared item and
-// byte budgets.
+// byte budgets. An entry with an omitted field is kept and reading continues, so
+// one oversized schema cannot hide the entries after it; the omission is
+// returned at the end.
 func appendItems(r *model.Result, method string, raw json.RawMessage, remaining *int, remainingBytes *int64) error {
 	// Decode one entry at a time: a bounded response may still contain
 	// millions of tiny entries that must not all allocate RawMessages.
@@ -100,6 +105,7 @@ func appendItems(r *model.Result, method string, raw json.RawMessage, remaining 
 	if err != nil || opening != json.Delim('[') {
 		return errors.New("inventory collection must be an array")
 	}
+	var omitted error
 	for items.More() {
 		if *remaining == 0 {
 			return errors.New("global inventory item limit reached")
@@ -115,11 +121,13 @@ func appendItems(r *model.Result, method string, raw json.RawMessage, remaining 
 		}
 		*remainingBytes -= int64(len(item))
 		*remaining-- // Omission markers are retained inventory entries too.
-		if err = appendItem(r, method, item); err != nil {
+		if err = appendItem(r, method, item); errors.Is(err, errMetadataTree) {
+			omitted = err
+		} else if err != nil {
 			return err
 		}
 	}
-	return nil
+	return omitted
 }
 
 // Limits apply before decoding into map[string]any. Counting tokens avoids
@@ -258,7 +266,13 @@ func appendItem(r *model.Result, method string, raw json.RawMessage) error {
 		r.Inventory.Prompts = append(r.Inventory.Prompts, v)
 	}
 	if limited {
-		failure(r, "inventory-metadata-limit", errMetadataTree)
+		recorded := false
+		for _, c := range r.Checks {
+			recorded = recorded || c.ID == "inventory-metadata-limit"
+		}
+		if !recorded {
+			failure(r, "inventory-metadata-limit", errMetadataTree)
+		}
 		return errMetadataTree
 	}
 	return nil

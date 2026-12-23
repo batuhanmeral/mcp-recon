@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +32,10 @@ type LocalServer struct {
 	Command        string `json:"command,omitempty"`
 	Transport      string `json:"transport"`
 	HasCredentials bool   `json:"has_credentials"`
+	// Fingerprint changes with the launch definition: full command, arguments,
+	// variable names and URL. Credential values are left out, so it cannot be
+	// used to guess them.
+	Fingerprint string `json:"fingerprint"`
 }
 
 // ErrNoServers marks a readable file that defines no MCP servers.
@@ -134,7 +140,7 @@ func serverGroups(b []byte) ([]serverGroup, error) {
 	if e := add("", root); e != nil {
 		return nil, e
 	}
-	var projects map[string]map[string]json.RawMessage
+	var projects map[string]json.RawMessage
 	if raw, ok := root["projects"]; ok && json.Unmarshal(raw, &projects) == nil {
 		paths := make([]string, 0, len(projects))
 		for p := range projects {
@@ -142,7 +148,11 @@ func serverGroups(b []byte) ([]serverGroup, error) {
 		}
 		sort.Strings(paths)
 		for _, p := range paths {
-			if e := add(filepath.Base(p)+"/", projects[p]); e != nil {
+			var project map[string]json.RawMessage
+			if json.Unmarshal(projects[p], &project) != nil {
+				return nil, errors.New("invalid project entry in client configuration")
+			}
+			if e := add(filepath.Base(p)+"/", project); e != nil {
 				return nil, e
 			}
 		}
@@ -226,17 +236,11 @@ func auditServer(name string, raw json.RawMessage, readable bool) (LocalServer, 
 		if entry.Type == "sse" {
 			s.Transport = "sse"
 		}
-		if strings.Contains(entry.URL, "${") {
-			// The address is only known after expansion by the client. Credentials
-			// can still sit next to the variables.
-			if credential.Token(entry.URL) {
-				literal = true
-			}
-			s.URL = "[contains variables]"
-		} else if e := auditURL(entry.URL, &s, note, add); e != nil {
+		if e := auditURL(entry.URL, &s, note, add); e != nil {
 			return LocalServer{}, nil, e
 		}
 	}
+	s.Fingerprint = fingerprint(entry.Command, entry.Args, entry.Env, entry.Headers, s.URL)
 	s.HasCredentials = literal || referenced
 	if literal {
 		add("LOCAL-PLAINTEXT-CREDENTIALS", "Configuration contains literal credential material or a credential-bearing URL.", "Use environment or secret-provider references; remove credential values from configuration.")
@@ -247,26 +251,72 @@ func auditServer(name string, raw json.RawMessage, readable bool) (LocalServer, 
 	return s, findings, nil
 }
 
+// fingerprint hashes the parts of a server entry that decide what runs or which
+// address is contacted.
+func fingerprint(command string, args []string, env, headers map[string]any, address string) string {
+	names := func(m map[string]any) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	data, _ := json.Marshal([]any{command, maskArguments(args), names(env), names(headers), address}) // Strings always encode.
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:8])
+}
+
+// urlVariable matches a reference inside a URL; group 1 is its name.
+var urlVariable = regexp.MustCompile(`\$\{([^{}:]*(?::[^{}-][^{}]*)?)(?::-[^{}]*)?\}`)
+
 func auditURL(raw string, s *LocalServer, note func(key, value string), add func(id, evidence, remediation string)) error {
-	u, err := url.Parse(raw)
+	// Parse the URL with variables replaced by plain words, so that everything
+	// around them is still checked, and put them back for classification.
+	var references, names []string
+	prefix := "mcpreconvar"
+	for strings.Contains(strings.ToLower(raw), prefix) {
+		prefix += "x"
+	}
+	protected := urlVariable.ReplaceAllStringFunc(raw, func(ref string) string {
+		references = append(references, ref)
+		names = append(names, "${"+urlVariable.FindStringSubmatch(ref)[1]+"}")
+		return fmt.Sprintf("%s%dz", prefix, len(references)-1)
+	})
+	put := func(text string, values []string) string {
+		for i, v := range values {
+			text = strings.ReplaceAll(text, fmt.Sprintf("%s%dz", prefix, i), v)
+		}
+		return text
+	}
+	classifyValue := note
+	note = func(key, value string) { classifyValue(key, put(value, references)) }
+
+	u, err := url.Parse(protected)
+	if len(references) > 0 && (err != nil || u.Host == "" || !member(u.Scheme, "http", "https")) {
+		// A variable supplies the scheme, host or port. Only the query is left to check.
+		if credential.Token(raw) {
+			note("token", raw)
+		}
+		if _, query, ok := strings.Cut(protected, "?"); ok {
+			values, _ := url.ParseQuery(query)
+			noteQuery(values, note)
+		}
+		s.URL = "[address set by variables]"
+		return nil
+	}
 	if err != nil || u.Host == "" || !member(u.Scheme, "http", "https") {
 		return errors.New("invalid local server URL")
 	}
 	if u.User != nil {
-		if password, ok := u.User.Password(); ok {
-			note("password", password)
-		} else {
+		// API keys are often sent as the user name with an empty password.
+		password, _ := u.User.Password()
+		note("password", password)
+		if password == "" {
 			note("password", u.User.Username())
 		}
 	}
-	for key, values := range u.Query() {
-		for _, value := range values {
-			note(key, value)
-			if randomSegment(value) {
-				note("token", value)
-			}
-		}
-	}
+	noteQuery(u.Query(), note)
 	for _, segment := range strings.Split(u.Path, "/") {
 		if randomSegment(segment) {
 			note("token", segment)
@@ -282,6 +332,7 @@ func auditURL(raw string, s *LocalServer, note func(key, value string), add func
 	if s.URL, err = NormalizeTarget(u.String()); err != nil {
 		return errors.New("unsafe local server URL")
 	}
+	s.URL = put(s.URL, names)
 	if u.Scheme == "http" && !audit.Loopback(u.Hostname()) {
 		add("LOCAL-INSECURE-HTTP", "Server URL uses HTTP.", "Use HTTPS for remote connections and credentials.")
 	}
@@ -289,6 +340,17 @@ func auditURL(raw string, s *LocalServer, note func(key, value string), add func
 		add("LOCAL-BROAD-BIND", "Server URL names an all-interface address.", "Use a specific interface and restrict inbound access.")
 	}
 	return nil
+}
+
+func noteQuery(query url.Values, note func(key, value string)) {
+	for key, values := range query {
+		for _, value := range values {
+			note(key, value)
+			if randomSegment(value) {
+				note("token", value)
+			}
+		}
+	}
 }
 
 func cleanLabel(s string) string {
@@ -390,6 +452,22 @@ func noteArguments(args []string, note func(key, value string)) {
 	}
 }
 
+// maskArguments drops every argument value that noteArguments would classify as
+// a literal credential.
+func maskArguments(args []string) []string {
+	out := append([]string(nil), args...)
+	for i, a := range args {
+		literal := false
+		noteArguments(args[i:i+1], func(key, value string) { literal = literal || classify(key, value) == literalCredential })
+		if m := assignmentArgument.FindStringSubmatch(a); literal && m != nil && !strings.HasPrefix(m[2], "//") {
+			out[i] = m[1] + "=[credential]"
+		} else if literal || i > 0 && strings.HasPrefix(args[i-1], "-") && !strings.HasPrefix(a, "-") && classify(args[i-1], a) == literalCredential {
+			out[i] = "[credential]"
+		}
+	}
+	return out
+}
+
 // launcher returns the normalized command and its arguments. The documented
 // Windows form "cmd /c npx ..." is unwrapped to the program it starts.
 func launcher(command string, args []string) (string, []string) {
@@ -412,15 +490,21 @@ func launcher(command string, args []string) (string, []string) {
 type launcherSpec struct {
 	args        []string
 	python      bool
-	packageFlag []string // options whose value is the package to install
+	packageFlag []string // options whose value replaces the positional package
+	extraFlag   []string // options whose value is installed in addition
 	valueFlag   []string // other options that consume the next argument
+	switches    []string // options without a value
 }
 
 // packageLauncher recognizes programs that download a package and run it.
 func packageLauncher(cmd string, args []string) *launcherSpec {
-	npm := launcherSpec{packageFlag: []string{"-p", "--package"}, valueFlag: []string{"--registry", "--cache", "--prefix", "-w", "--workspace"}}
-	uv := launcherSpec{python: true, packageFlag: []string{"--from"}, valueFlag: []string{"-p", "--python", "--with", "-i", "--index-url", "--index", "--default-index", "--extra-index-url", "--directory", "--cache-dir"}}
-	pipx := launcherSpec{python: true, packageFlag: []string{"--spec"}, valueFlag: []string{"--python", "-i", "--index-url", "--pip-args"}}
+	npm := launcherSpec{packageFlag: []string{"-p", "--package"}, valueFlag: strings.Fields("--registry --cache --prefix -w --workspace --userconfig --globalconfig --loglevel --script-shell --node-options --shell -c --call"),
+		switches: strings.Fields("-y --yes --no -n --no-install -q --quiet -s --silent --verbose --offline --prefer-offline --prefer-online --ignore-existing --ignore-scripts --bun --workspaces")}
+	uv := launcherSpec{python: true, packageFlag: []string{"--from"}, extraFlag: []string{"--with"},
+		valueFlag: strings.Fields("-p --python -i --index-url --index --default-index --extra-index-url --directory --project --cache-dir --env-file --config-file --with-requirements --with-editable -c --constraints --constraint -b --build-constraints --overrides -f --find-links --index-strategy --keyring-provider --exclude-newer --resolution --prerelease --link-mode --color --python-preference --python-platform --torch-backend --allow-insecure-host -P --upgrade-package --refresh-package --reinstall-package -C --config-setting"),
+		switches:  strings.Fields("-q --quiet -v --verbose -n --no-cache -U --upgrade --refresh --reinstall --isolated --offline --native-tls --no-config --no-env-file --no-index --no-build --no-binary --no-progress --no-python-downloads --managed-python --no-managed-python")}
+	pipx := launcherSpec{python: true, packageFlag: []string{"--spec"}, extraFlag: []string{"--with"}, valueFlag: strings.Fields("--python -i --index-url --pip-args --backend"),
+		switches: strings.Fields("-q --quiet -v --verbose --no-cache --pypackages --system-site-packages --fetch-missing-python")}
 	for _, l := range []struct {
 		cmd, sub string
 		spec     launcherSpec
@@ -444,27 +528,51 @@ var (
 	commitPin          = regexp.MustCompile(`[@#][0-9a-fA-F]{40}(?:$|#)`)
 )
 
+// unpinnedPackage reports whether any package that the launcher installs lacks
+// an exact version. When an unknown option hides which argument is the package,
+// the launch counts as unpinned unless both candidates are fixed.
 func unpinnedPackage(cmd string, args []string) bool {
 	l := packageLauncher(cmd, args)
 	if l == nil {
 		return false
 	}
-	spec := ""
-	for i := 0; i < len(l.args) && spec == ""; i++ {
+	var chosen, extra, positional []string
+	unknown := false
+	for i := 0; i < len(l.args) && len(positional) == 0; i++ {
 		a := l.args[i]
 		flag, value, inline := strings.Cut(a, "=")
-		switch {
-		case !strings.HasPrefix(a, "-"):
-			spec = a
-		case member(flag, l.packageFlag...) && inline:
-			spec = value
-		case member(a, l.packageFlag...) && i+1 < len(l.args):
-			spec = l.args[i+1]
-		case member(a, l.valueFlag...):
+		takesValue := member(flag, l.packageFlag...) || member(flag, l.extraFlag...) || member(flag, l.valueFlag...)
+		if takesValue && !inline && i+1 < len(l.args) {
 			i++
+			value = l.args[i]
+		}
+		switch {
+		case a == "--":
+		case !strings.HasPrefix(a, "-"):
+			positional = append(positional, a)
+			if unknown && i+1 < len(l.args) && !strings.HasPrefix(l.args[i+1], "-") {
+				positional = append(positional, l.args[i+1])
+			}
+		case member(flag, l.packageFlag...):
+			chosen = append(chosen, value)
+		case member(flag, l.extraFlag...):
+			extra = append(extra, strings.Split(value, ",")...)
+		case !takesValue && !inline && !member(flag, l.switches...):
+			unknown = true
 		}
 	}
-	return spec == "" || !pinned(spec, l.python)
+	if len(chosen) == 0 {
+		chosen = positional
+	}
+	if len(chosen) == 0 {
+		return true
+	}
+	for _, spec := range append(chosen, extra...) {
+		if !pinned(spec, l.python) {
+			return true
+		}
+	}
+	return false
 }
 
 func pinned(spec string, python bool) bool {

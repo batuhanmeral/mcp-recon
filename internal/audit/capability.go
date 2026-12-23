@@ -19,9 +19,10 @@ var capabilityRules = []struct {
 	hint              string
 	name, description *regexp.Regexp
 }{
-	{"shell", regexp.MustCompile(`\b(shell|bash|powershell|exec|subprocess|terminal|(?:run|execute) (?:command|script|cmd))\b`),
-		regexp.MustCompile(`\b(?:execut|run)(?:e|es|s|ing|ning)? (?:\w+ ){0,2}(?:shell|bash|terminal|system|powershell) (?:commands?|scripts?)\b|\b(?:execut|run)(?:e|es|s)? arbitrary (?:commands?|code)\b`)},
+	{"shell", regexp.MustCompile(`\b(shell|bash|powershell|exec|subprocess|terminal|(?:run|execute|exec|eval) (?:commands?|scripts?|cmd|code|programs?|python|javascript|js|node))\b`),
+		regexp.MustCompile(`\b(?:execut|run)(?:e|es|s|ing|ning)? (?:\w+ ){0,2}(?:shell|bash|terminal|system|powershell) (?:commands?|scripts?)\b|\b(?:execut|run)(?:e|es|s)? (?:arbitrary |untrusted |python |javascript |js |typescript |ruby )(?:commands?|code|scripts?)\b`)},
 	{"dispatch", regexp.MustCompile(`\b(dispatch|dispatcher|(?:invoke|call|run|execute) tool|eval)\b`), nil},
+	{"sql", regexp.MustCompile(`\bsql\b|\b(?:run|execute|exec) quer(?:y|ies)\b`), nil},
 	{"filesystem", regexp.MustCompile(`\b(files?|filesystem|director(?:y|ies)|folders?)\b`),
 		regexp.MustCompile(`\b(?:read|write|open|list|delete|create|edit|move|copy)(?:s|ing)? ` + filler + `(?:files?|director(?:y|ies)|folders?)\b`)},
 	{"network", regexp.MustCompile(`\b(fetch|https?|url|download|webhook|crawl|scrape)\b`),
@@ -55,13 +56,10 @@ func capabilityHints(tool *model.Tool) []string {
 	return hints
 }
 
-// knownNames lists identifiers a tool may mention without pointing outside the
-// server: the offered tools and the properties of its own input schema.
-func knownNames(offered map[string]bool, schema map[string]any) map[string]bool {
-	known := make(map[string]bool, len(offered))
-	for name := range offered {
-		known[name] = true
-	}
+// schemaNames lists the property names and enum values of a schema, which a tool
+// may mention without pointing at another tool.
+func schemaNames(schema map[string]any) map[string]bool {
+	known := map[string]bool{}
 	var walk func(v any)
 	walk = func(v any) {
 		switch v := v.(type) {

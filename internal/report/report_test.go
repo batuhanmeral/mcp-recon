@@ -518,3 +518,31 @@ func TestCompareServerIdentityAndChangedFields(t *testing.T) {
 		t.Fatalf("identical scans drifted: %+v %v", same, err)
 	}
 }
+
+func TestDetectedCredentialFormatsAreRedacted(t *testing.T) {
+	google := "AIza" + strings.Repeat("Sy1", 11) + "ab"
+	pem := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----"
+	for _, format := range []string{"text", "json", "html", "sarif", "ndjson"} {
+		in := sample()
+		in[0].Instructions = "key " + google
+		in[0].Inventory.Tools[0].Description = "Use " + pem + " here"
+		in[0].Inventory.Tools[0].Meta = map[string]any{"note": google}
+		var b bytes.Buffer
+		if err := Render(&b, format, in); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(b.String(), google) || strings.Contains(b.String(), "MIIEvQIBADANBgkq") {
+			t.Errorf("%s: credential printed: %s", format, b.String())
+		}
+	}
+}
+
+func TestCompareRemovedClientConfiguration(t *testing.T) {
+	local := func(target string) model.Result {
+		return model.Result{SchemaVersion: "1.0", Target: target, Status: "complete", Protocol: "local-mcp", Metadata: map[string]any{"servers": []any{map[string]any{"name": "a"}}}}
+	}
+	diff, err := Compare([]model.Result{local("local:x"), local("local:y")}, []model.Result{local("local:x")})
+	if err != nil || len(diff.Removed) != 2 || diff.Removed[0].Kind != "local_config" || diff.Removed[1].Kind != "local_server" {
+		t.Fatalf("%+v %v", diff, err)
+	}
+}

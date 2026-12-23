@@ -105,6 +105,11 @@ func TestCapabilityHints(t *testing.T) {
 	for _, tc := range []struct{ name, description, want string }{
 		{"execute_shell", "", "shell"},
 		{"run-command", "", "shell"},
+		{"run_code", "", "shell"},
+		{"execute_python", "", "shell"},
+		{"executeCommands", "", "shell"},
+		{"sandbox", "Execute Python code in a container", "shell"},
+		{"execute_sql", "", "sql"},
 		{"read_file", "", "filesystem"},
 		{"deleteRecord", "", "write"},
 		{"fetch_url", "", "network"},

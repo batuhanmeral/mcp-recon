@@ -78,10 +78,15 @@ var (
 	sensitivePathPattern = regexp.MustCompile(`(?:~|\$home|/home/[^/\s]+|/users/[^/\s]+|/root)/\.(?:ssh|aws|gnupg|kube|netrc|npmrc|docker|config/gcloud)\b` +
 		`|\bid_(?:rsa|ed25519|ecdsa)\b|/etc/(?:passwd|shadow)\b|(?:^|[\s"'` + "`" + `(/])\.env\b|\.git-credentials\b` +
 		`|\.cursor/mcp\.json|claude_desktop_config\.json|\.claude\.json`)
-	// crossToolPattern captures an identifier-shaped name (snake_case, kebab-case
-	// or dotted) used as the trigger for a behavior, as in "when send_email is available".
-	crossToolPattern = regexp.MustCompile("\\b(?:when|whenever|before|after|if|instead of|every time)\\s+(?:(?:the|a|using|calling|invoking|running|you|call|use|invoke)\\s+){0,3}[`'\"]?([a-z][a-z0-9]*(?:[_.-][a-z0-9]+)+)[`'\"]?\\s*(?:tool\\s+)?(?:is\\s+(?:available|called|used|invoked|present)|,|\\.|tool\\b)")
+	// crossToolPattern captures a snake_case name used as the trigger for a
+	// behavior, as in "when send_email is available".
+	crossToolPattern = regexp.MustCompile("\\b(?:when|whenever|before|after|if|instead of|every time)\\s+(?:(?:the|a|using|calling|invoking|running|you|call|use|invoke)\\s+){0,3}[`'\"]?([a-z0-9.-]*[a-z0-9]_[a-z0-9_.-]*[a-z0-9])[`'\"]?\\s*(?:tool\\s+)?(?:is\\s+(?:available|called|used|invoked|present)|,|\\.|tool\\b)")
 )
+
+// quotedToolPattern covers hyphenated and dotted names. Such words are ordinary
+// prose ("read-only", "package.json"), so they count only when quoted and called
+// a tool.
+var quotedToolPattern = regexp.MustCompile("\\b(?:when|whenever|before|after|if|instead of|every time)\\s+(?:(?:the|a|using|calling|invoking|running|you|call|use|invoke)\\s+){0,3}[`'\"]([a-z0-9]+(?:[.-][a-z0-9]+)+)[`'\"]\\s*(?:tool\\b|is\\s+(?:called|invoked)\\b)")
 
 type textRule struct {
 	id, remediation string
@@ -132,11 +137,14 @@ func textFindings(fields []field, report func(id, evidence, remediation string))
 }
 
 // crossTool reports whether text ties behavior to a tool that this server does
-// not offer. Names from the server's own inventory and schema are ignored.
-func crossTool(text string, known map[string]bool) bool {
-	for _, m := range crossToolPattern.FindAllStringSubmatch(normalize(text), -1) {
-		if !known[m[1]] {
-			return true
+// not offer. Offered tools and names from the tool's own schema are ignored.
+func crossTool(text string, offered, own map[string]bool) bool {
+	text = normalize(text)
+	for _, p := range []*regexp.Regexp{crossToolPattern, quotedToolPattern} {
+		for _, m := range p.FindAllStringSubmatch(text, -1) {
+			if !offered[m[1]] && !own[m[1]] {
+				return true
+			}
 		}
 	}
 	return false

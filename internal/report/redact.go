@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/batuhanmeral/mcp-recon/internal/credential"
 	"github.com/batuhanmeral/mcp-recon/internal/model"
 )
 
@@ -82,7 +83,7 @@ func Redact(text string) string {
 	text = credentialHeader.ReplaceAllString(text, "[REDACTED_HEADER]")
 	text = bearer.ReplaceAllString(text, "Bearer "+hidden)
 	text = assignment.ReplaceAllString(text, "${1}"+hidden)
-	return credentialToken.ReplaceAllString(text, hidden)
+	return credential.Mask(credentialToken.ReplaceAllString(text, hidden), hidden)
 }
 
 func sensitiveKey(key string) bool {

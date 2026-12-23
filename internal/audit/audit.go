@@ -43,7 +43,7 @@ var catalog = []Rule{
 	{"METADATA-SENSITIVE-PATH", "Metadata refers to a credential or client configuration file", "medium", "prompt-injection"},
 	{"METADATA-SECRET", "Possible credential material in metadata", "high", "secrets"},
 	{"TOOL-CROSS-REFERENCE", "Tool text sets rules for a tool this server does not offer", "medium", "prompt-injection"},
-	{"TOOL-SHELL", "Possible command execution capability", "medium", "capability"},
+	{"TOOL-SHELL", "Possible command or code execution capability", "medium", "capability"},
 	{"TOOL-DYNAMIC-DISPATCH", "Possible dynamic dispatch capability", "medium", "capability"},
 	{"TOOL-SCHEMA-INVALID", "Missing or invalid object input schema", "low", "schema"},
 	{"TOOL-SCHEMA-UNBOUNDED", "Input schema lacks explicit structural bounds", "info", "schema"},
@@ -121,7 +121,7 @@ func Analyze(r *model.Result) {
 		endpoint = r.Target
 	}
 	u, err := url.Parse(endpoint)
-	if err == nil && u.Scheme == "http" && !Loopback(u.Hostname()) {
+	if err == nil && u.Scheme == "http" && !r.Offline && !Loopback(u.Hostname()) {
 		add("TRANSPORT-PLAINTEXT", "high", "", "The observed endpoint uses HTTP without transport encryption.", "Use HTTPS for connections crossing a trust boundary.")
 	}
 	headers := map[string]string{}
@@ -187,14 +187,14 @@ func Analyze(r *model.Result) {
 		nameCheck("tool", tool.Name)
 		fields := []field{{"name", tool.Name}, {"title", tool.Title}, {"description", tool.Description}, {"inputSchema", flatten(tool.InputSchema)}, {"outputSchema", flatten(tool.OutputSchema)}, {"annotations", flatten(tool.Annotations)}, {"_meta", flatten(tool.Meta)}}
 		scanText(subject, fields...)
-		if crossTool(tool.Title+"\n"+tool.Description+"\n"+fields[3].text, knownNames(offered, tool.InputSchema)) {
+		if crossTool(tool.Title+"\n"+tool.Description+"\n"+fields[3].text, offered, schemaNames(tool.InputSchema)) {
 			add("TOOL-CROSS-REFERENCE", "low", subject, "The tool text ties behavior to a tool that is absent from this server's inventory. Legitimate companion servers do this too.", "Check that the text does not change how another server's tool is used.")
 		}
 		tool.CapabilityHints = capabilityHints(tool)
 		for _, hint := range tool.CapabilityHints {
 			switch hint {
 			case "shell":
-				add("TOOL-SHELL", "low", subject, "Tool naming or description suggests command execution. No tool was invoked and no vulnerability was demonstrated.", "Review authorization, input validation, and isolation for this capability.")
+				add("TOOL-SHELL", "low", subject, "Tool naming or description suggests command or code execution. No tool was invoked and no vulnerability was demonstrated.", "Review authorization, input validation, and isolation for this capability.")
 			case "dispatch":
 				add("TOOL-DYNAMIC-DISPATCH", "low", subject, "Tool naming suggests that it runs other tools or evaluates code. No tool was invoked and no vulnerability was demonstrated.", "Review which operations the dispatcher can reach and how they are authorized.")
 			}

@@ -28,7 +28,7 @@ Usage:
   mcp-recon scan --authorized --target https://host/mcp [options]
   mcp-recon discover --authorized --target https://host [options]
   mcp-recon inspect --file tools.json [--file prompts.json] [--name NAME] [report options]
-  mcp-recon local --all | --file client-config.json [report options]
+  mcp-recon local --all | --file client-config.json [--name NAME] [report options]
   mcp-recon diff --before old.json --after new.json [--fail-on-drift] [--format text|json]
   mcp-recon config init
   mcp-recon config validate --config scanner.json
@@ -347,16 +347,17 @@ func configCommand(args []string, out, errOut io.Writer) int {
 func localCommand(args []string, out, errOut io.Writer) int {
 	f := flags("local")
 	var files stringList
-	var output string
+	var output, name string
 	all := false
 	format, threshold := "text", "none"
 	f.Var(&files, "file", "client config")
 	f.BoolVar(&all, "all", false, "known client configs")
+	f.StringVar(&name, "name", "", "report target name for a single file")
 	f.StringVar(&output, "output", "", "report file")
 	f.StringVar(&format, "format", format, "report format")
 	f.StringVar(&threshold, "fail-on", threshold, "severity threshold")
-	if f.Parse(args) != nil || f.NArg() != 0 || all == (len(files) > 0) {
-		return fail(errOut, errors.New("local requires either --file FILE or --all, and valid report options"))
+	if f.Parse(args) != nil || f.NArg() != 0 || all == (len(files) > 0) || name != "" && len(files) != 1 {
+		return fail(errOut, errors.New("local requires either --file FILE or --all, --name only with one file, and valid report options"))
 	}
 	if !validSeverity(threshold) || !validFormat(format) {
 		return fail(errOut, errors.New("unsupported severity or report format"))
@@ -367,6 +368,9 @@ func localCommand(args []string, out, errOut io.Writer) int {
 			r, e := localResult(path)
 			if e != nil {
 				return fail(errOut, e)
+			}
+			if name != "" {
+				r.Target = "local:" + name
 			}
 			results = append(results, r)
 		}
