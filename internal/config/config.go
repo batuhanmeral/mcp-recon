@@ -38,7 +38,7 @@ type Config struct {
 }
 
 func Defaults() Config {
-	return Config{TimeoutSeconds: 10, IntervalMS: 250, MaxRequests: 32, MaxPages: 5, MaxItems: 500, MaxBodyBytes: 2 << 20, MaxInventoryBytes: 4 << 20, Concurrency: 2, Paths: []string{"/mcp", "/sse", "/.well-known/agent-card.json", "/.well-known/agent.json", "/openapi.json"}, Format: "text", FailOn: "none", Mode: "scan"}
+	return Config{TimeoutSeconds: 10, IntervalMS: 250, MaxRequests: 32, MaxPages: 5, MaxItems: 500, MaxBodyBytes: 2 << 20, MaxInventoryBytes: 4 << 20, Concurrency: 2, Paths: []string{"/mcp", "/api/mcp", "/.well-known/agent-card.json", "/.well-known/agent.json"}, Format: "text", FailOn: "none", Mode: "scan"}
 }
 
 func readJSON(path string, max int64) ([]byte, error) {

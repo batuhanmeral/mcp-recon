@@ -112,7 +112,7 @@ func TestCapabilityHints(t *testing.T) {
 		{"helper", "Reads the given text files from disk", "filesystem"},
 		{"helper", "Runs arbitrary code on the host", "shell"},
 		// Single words in prose are not capabilities.
-		{"list_users", "Results come from the directory service on request.", ""},
+		{"list_users", "Results are read from the directory service on request.", ""},
 		{"evaluate_model", "Search shell companies by name", ""},
 	} {
 		tool := safeTool()

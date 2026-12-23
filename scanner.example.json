@@ -2,7 +2,7 @@
   "authorized": false,
   "targets": ["https://mcp.example.com/mcp"],
   "allowed_origins": ["https://mcp.example.com"],
-  "paths": ["/mcp", "/.well-known/agent-card.json", "/openapi.json"],
+  "paths": ["/mcp", "/api/mcp", "/.well-known/agent-card.json"],
   "timeout_seconds": 10,
   "interval_ms": 250,
   "max_requests": 32,

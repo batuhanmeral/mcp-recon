@@ -120,6 +120,14 @@ func riskSummary(r model.Risk) string {
 	return r.Level + " (" + strings.Join(parts, ", ") + ")"
 }
 
+// named shows a display title next to the name, since clients may show only the title.
+func named(name, title string) string {
+	if title == "" || title == name {
+		return name
+	}
+	return name + " \"" + title + "\""
+}
+
 func writeText(b *strings.Builder, r model.Result) {
 	fmt.Fprintf(b, "%s [%s]\n", r.Target, r.Status)
 	fmt.Fprintf(b, "  Protocol: %s confirmed=%t\n", strings.TrimSpace(r.Protocol+" "+r.ProtocolVersion), r.Confirmed)
@@ -146,16 +154,16 @@ func writeText(b *strings.Builder, r model.Result) {
 		if len(item.CapabilityHints) > 0 {
 			hints = " [" + strings.Join(item.CapabilityHints, ", ") + "]"
 		}
-		fmt.Fprintf(b, "    Tool %s%s: %s\n", item.Name, hints, item.Description)
+		fmt.Fprintf(b, "    Tool %s%s: %s\n", named(item.Name, item.Title), hints, item.Description)
 	}
 	for _, item := range v.Resources {
-		fmt.Fprintf(b, "    Resource %s (%s): %s\n", item.Name, item.URI, item.Description)
+		fmt.Fprintf(b, "    Resource %s (%s): %s\n", named(item.Name, item.Title), item.URI, item.Description)
 	}
 	for _, item := range v.Templates {
-		fmt.Fprintf(b, "    Resource template %s (%s): %s\n", item.Name, item.URITemplate, item.Description)
+		fmt.Fprintf(b, "    Resource template %s (%s): %s\n", named(item.Name, item.Title), item.URITemplate, item.Description)
 	}
 	for _, item := range v.Prompts {
-		fmt.Fprintf(b, "    Prompt %s: %s\n", item.Name, item.Description)
+		fmt.Fprintf(b, "    Prompt %s: %s\n", named(item.Name, item.Title), item.Description)
 	}
 	for _, item := range v.Skills {
 		data, _ := json.Marshal(item) // Decoded from JSON, so it always encodes.
@@ -211,10 +219,13 @@ func escapePresentation(s string) string {
 		case '\t':
 			b.WriteString(`\t`)
 		default:
-			if unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
-				fmt.Fprintf(&b, `\u%04x`, r)
-			} else {
+			switch {
+			case !unicode.Is(unicode.Cf, r) && r != '\u2028' && r != '\u2029' && !audit.Invisible(r):
 				b.WriteRune(r)
+			case r > 0xFFFF:
+				fmt.Fprintf(&b, `\U%08x`, r)
+			default:
+				fmt.Fprintf(&b, `\u%04x`, r)
 			}
 		}
 	}

@@ -59,7 +59,7 @@ func normalize(s string) string {
 		switch {
 		case unicode.IsSpace(r):
 			return ' '
-		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || invisible(r):
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || Invisible(r):
 			return -1
 		}
 		return unicode.ToLower(r)
@@ -142,8 +142,8 @@ func crossTool(text string, known map[string]bool) bool {
 	return false
 }
 
-// invisible reports characters that render as nothing and are not in category Cf.
-func invisible(r rune) bool {
+// Invisible reports characters that render as nothing and are not in category Cf.
+func Invisible(r rune) bool {
 	return r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0xFFA0 || r >= 0xE0100 && r <= 0xE01EF
 }
 
@@ -176,7 +176,7 @@ func hiddenUnicode(s string) string {
 			if end > i+1 && end < len(runes) && runes[end] == 0xE007F {
 				i = end
 			}
-		case r >= 0xE0000 && r <= 0xE007F, r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069, invisible(r):
+		case r >= 0xE0000 && r <= 0xE007F, r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069, Invisible(r):
 			count(r)
 		case unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t':
 			count(r)

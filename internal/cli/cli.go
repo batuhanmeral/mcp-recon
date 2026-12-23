@@ -21,17 +21,27 @@ import (
 	"github.com/batuhanmeral/mcp-recon/internal/scanner"
 )
 
-const usage = `mcp-recon — authorized MCP and AI agent security scanner
+const usage = `mcp-recon: see what an MCP server exposes and how it tries to steer the model,
+without running any of it.
 
 Usage:
   mcp-recon scan --authorized --target https://host/mcp [options]
   mcp-recon discover --authorized --target https://host [options]
-  mcp-recon local --file client-config.json [--format json]
-  mcp-recon diff --before baseline.json --after current.json [--format json]
+  mcp-recon inspect --file tools.json [--file prompts.json] [--name NAME] [report options]
+  mcp-recon local --all | --file client-config.json [report options]
+  mcp-recon diff --before old.json --after new.json [--fail-on-drift] [--format text|json]
   mcp-recon config init
   mcp-recon config validate --config scanner.json
   mcp-recon rules
   mcp-recon version
+
+Commands:
+  scan      Inventory and audit live servers over Streamable HTTP
+  discover  Identify the protocol only
+  inspect   Audit saved list results or a JSON-RPC transcript offline ('-' reads
+            standard input). Use it for stdio servers.
+  local     Audit MCP client configuration files offline
+  diff      Compare two JSON reports: server identity, inventory and findings
 
 Scan options:
   --target URL           Repeatable explicit HTTP(S) endpoint or origin
@@ -50,6 +60,8 @@ Scan options:
   --max-items N         Per-target inventory limit, 1..5000 (default 500)
   --max-inventory-bytes N  Per-target MCP inventory bytes, 1..16777216 (default 4194304)
   --max-body-bytes N    Response limit up to 8388608 (default 2097152)
+
+Report options (scan, discover, inspect, local):
   --format FORMAT       text, json, ndjson, sarif, html (default text)
   --output FILE         Private report file; refuses existing destinations
   --fail-on LEVEL       none, info, low, medium, high, critical (default none)
@@ -59,13 +71,12 @@ Safety:
   After MCP HTTP 401: at most 5 same-origin OAuth metadata GETs, without tokens.
   No tools/call, resource reads, prompt execution, local process launches,
   redirects, linked-server crawling, exploit payloads or telemetry.
-  MCP schema/annotation/argument trees: at most 4096 nodes and depth 32.
+  MCP metadata trees: at most 4096 nodes and depth 32.
   Origin targets probe configured paths; non-root endpoint paths are exact.
-  Streamable HTTP JSON/SSE is supported. Legacy SSE, WebSocket and stdio
-  endpoints are not actively enumerated. Local client JSON is read passively.
-  Risk scores are heuristic, not CVSS. Incomplete results are never clean bills.
+  Legacy SSE, WebSocket and stdio endpoints are not contacted.
+  Findings are heuristic. Incomplete results are never clean bills.
 
-Exit codes: 0 success, 1 severity threshold reached, 2 usage/output error,
+Exit codes: 0 success, 1 severity threshold or drift, 2 usage/output error,
             3 incomplete scan, 130 interrupted.
 `
 

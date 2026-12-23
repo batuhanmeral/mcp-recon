@@ -22,7 +22,7 @@ func TestLoadStrictDefaults(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if c.TimeoutSeconds != 10 || c.IntervalMS != 300 || c.Authorized || len(c.Paths) != 5 {
+	if c.TimeoutSeconds != 10 || c.IntervalMS != 300 || c.Authorized || len(c.Paths) != 4 {
 		t.Fatalf("bad defaults %+v", c)
 	}
 	for _, s := range []string{`{"unknown":true}`, `{} {}`, `null`, `[]`, `{"token_env":7}`, strings.Repeat(" ", 1048577)} {

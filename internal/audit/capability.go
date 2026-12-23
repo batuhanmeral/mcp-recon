@@ -7,6 +7,10 @@ import (
 	"github.com/batuhanmeral/mcp-recon/internal/model"
 )
 
+// filler allows articles and adjectives between a verb and its object, but no
+// preposition: "read from the directory service" is not filesystem access.
+const filler = `(?:(?:an?|the|all|any|of|new|existing|local|remote|given|specific|single|multiple|text|complete|contents?|or|more|one) )*`
+
 // Capability hints describe what a tool appears to do. They are inventory
 // labels, not findings: a file server is expected to have filesystem tools.
 // Names are matched word by word; descriptions need a verb and an object, since
@@ -19,9 +23,9 @@ var capabilityRules = []struct {
 		regexp.MustCompile(`\b(?:execut|run)(?:e|es|s|ing|ning)? (?:\w+ ){0,2}(?:shell|bash|terminal|system|powershell) (?:commands?|scripts?)\b|\b(?:execut|run)(?:e|es|s)? arbitrary (?:commands?|code)\b`)},
 	{"dispatch", regexp.MustCompile(`\b(dispatch|dispatcher|(?:invoke|call|run|execute) tool|eval)\b`), nil},
 	{"filesystem", regexp.MustCompile(`\b(files?|filesystem|director(?:y|ies)|folders?)\b`),
-		regexp.MustCompile(`\b(?:read|write|open|list|delete|create|edit|move|copy)(?:s|ing)? (?:\w+ ){0,3}(?:files?|director(?:y|ies)|folders?)\b`)},
+		regexp.MustCompile(`\b(?:read|write|open|list|delete|create|edit|move|copy)(?:s|ing)? ` + filler + `(?:files?|director(?:y|ies)|folders?)\b`)},
 	{"network", regexp.MustCompile(`\b(fetch|https?|url|download|webhook|crawl|scrape)\b`),
-		regexp.MustCompile(`\b(?:fetch|download|request|retrieve|crawl|scrape|open)(?:s|es|ing)? (?:\w+ ){0,3}(?:urls?|webpages?|web pages?|websites?)\b`)},
+		regexp.MustCompile(`\b(?:fetch|download|request|retrieve|crawl|scrape|open)(?:s|es|ing)? ` + filler + `(?:urls?|webpages?|web pages?|websites?)\b`)},
 	{"write", regexp.MustCompile(`\b(write|delete|remove|update|create|insert|modify|upload|edit|move|send|publish|drop)\b`), nil},
 }
 
