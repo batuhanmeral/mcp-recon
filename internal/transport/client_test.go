@@ -453,8 +453,10 @@ func startDNS(t *testing.T, answer [4]byte, silent bool, extra ...[4]byte) *atom
 		}
 	}()
 	original := net.DefaultResolver
-	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "udp", dns.LocalAddr().String())
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		// A canceled lookup can still dial during cleanup. net.Dialer would read
+		// net.DefaultResolver then and race with the restore below.
+		return net.DialUDP("udp", nil, dns.LocalAddr().(*net.UDPAddr))
 	}}
 	t.Cleanup(func() {
 		net.DefaultResolver = original
